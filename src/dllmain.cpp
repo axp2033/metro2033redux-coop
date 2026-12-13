@@ -182,7 +182,12 @@ static DWORD WINAPI main_thread(LPVOID) {
     // A host restarted after a death (or a test) loads this save itself: past the title screen, then gameload; the
     // auto host below fires once the loaded level runs.
     char load[64] = {};
-    if (cfg.mode == "host" && GetEnvironmentVariableA("METRO_COOP_LOAD", load, sizeof(load)))
+    char copyv[8] = {};
+    const bool via_loader = GetEnvironmentVariableA("METRO_COOP_COPY", copyv, sizeof(copyv)) > 0;  // dinput8 loader
+    bool have_load = GetEnvironmentVariableA("METRO_COOP_LOAD", load, sizeof(load)) > 0;
+    SetEnvironmentVariableA("METRO_COOP_LOAD", nullptr);  // one use only: later restarts must not inherit it
+    if (via_loader) have_load = false;  // loader: no reload after death (the host is revived in place instead)
+    if (cfg.mode == "host" && have_load)
         exec.push("@wait_log playing video 30;@wait 1;@pad 1000 0 0 200;@wait 2;@pad 0010 0 0 200;@wait 2;"
                   "@pad 1000 0 0 200;@wait 2;gameload " + std::string(load) + ";@wait_log load save bin 30;@wait 1;@finish_load");
     if (!auto_done) LOG_INFO("mode: " + cfg.mode);
@@ -213,11 +218,19 @@ static DWORD WINAPI main_thread(LPVOID) {
         // our environment (METRO_COOP_*). A fresh process is the only reliable way back into a network game: a
         // second in-process reload crashed (RVA 0x3175A) and an in-process reconnect never loads the level (FINDINGS 5.9).
         auto restart = [&](const std::string& args) {
-            std::string cmd = "\"" + dir + "MetroCoopLauncher.exe\" " + args;
+            // Loaded by the dinput8.dll loader (Steam exe, no launcher): start metro.exe from the game folder
+            // directly. The loader keeps the copy number in METRO_COOP_COPY, which the new process inherits.
+            std::string cmd, cwd = dir;
+            char copyv[8] = {};
+            if (GetEnvironmentVariableA("METRO_COOP_COPY", copyv, sizeof(copyv))) {
+                std::string game = dir.substr(0, dir.find_last_of("\\/", dir.size() - 2) + 1);
+                cmd = "\"" + game + "metro.exe\"";
+                cwd = game;
+            } else cmd = "\"" + dir + "MetroCoopLauncher.exe\" " + args;
             STARTUPINFOA si = {sizeof(si)};
             PROCESS_INFORMATION pi = {};
-            LOG_INFO("restarting: " + cmd);
-            if (CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi)) {
+            LOG_INFO("restarting: " + cmd + " (" + args + ")");
+            if (CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, cwd.c_str(), &si, &pi)) {
                 CloseHandle(pi.hThread);
                 CloseHandle(pi.hProcess);
                 TerminateProcess(GetCurrentProcess(), 0);
@@ -230,7 +243,11 @@ static DWORD WINAPI main_thread(LPVOID) {
         // restarts too (below).
         // shortcut: a down/revive system may replace this later.
         static uint64_t dead_since = 0;
-        if (engine_host_dead()) {
+        if (via_loader) {
+            // loader: engine_tick revives the host in place; a restart + reload crashed (2026-12-08, RVA 0x93A50B)
+            if (engine_host_dead() && !dead_since) { dead_since = now; LOG_INFO("host died (no restart with the loader)"); }
+            else if (!engine_host_dead()) dead_since = 0;
+        } else if (engine_host_dead()) {
             if (!dead_since) dead_since = now;
             if (now - dead_since > 4000) {
                 const char* save = engine_checkpoint_saved() ? "coop_auto_save" : "coop_session";
@@ -277,6 +294,21 @@ static DWORD WINAPI main_thread(LPVOID) {
         } else follow_since = 0;
         if (engine_level_following()) lost_since = 0;  // waiting for the host's next level, handled above
         else if (engine_client_in_session()) in_session = true, lost_since = 0, retries = 0;
+        else if (via_loader && !in_session && join_at && !engine_client_connected() && now - join_at > 20000) {
+            // loader: the host was not up yet (joined too early). Try again in this process every 20 s (an F11 like
+            // this worked on 2026-12-08); cap 10 tries, then the restart below takes over.
+            static int rejoins = 0;
+            if (rejoins < 10) {
+                ++rejoins;
+                LOG_INFO("no session yet: joining again (" + std::to_string(rejoins) + ")");
+                exec.push("disconnect;@wait 3;@join " + cfg.join_address);
+                join_at = now;
+            } else if (retries < 3 && now - join_at > 90000) {
+                SetEnvironmentVariableA("METRO_COOP_RETRY", std::to_string(retries + 1).c_str());
+                restart("--join " + cfg.join_address);
+                join_at = 0;
+            }
+        }
         else if (retries < 3 && (in_session || (join_at && now - join_at > 90000))) {
             if (!lost_since) lost_since = now;
             if (now - lost_since > 5000) {

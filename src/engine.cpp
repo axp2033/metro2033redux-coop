@@ -38,6 +38,40 @@ void engine_watch_write(uintptr_t addr);
 static void pad_command(const std::string& args);
 static void aim_command(unsigned id, unsigned ms);
 static LONG CALLBACK av_veh(EXCEPTION_POINTERS* e);
+
+// Crash skips ported from the MetroCoop mod (verified there on the Steam exe, 2026-12-05/06):
+//  0x411CE2: owner lookup RVA 0x4307C0 returned null (rax=0) -> continue at 0x411D57 (the function's null branch)
+//  0x79CA22: physics object without a body (rdi=0), the game skips the null check -> loop continue at 0x79CD69
+//  0x525F60..0x526181: hand animation (Tab) on a cloned player, bone index outside the table -> unwind the whole
+//                      function to its caller with rax=0
+static volatile LONG g_fix_counts[3] = {};
+static LONG CALLBACK crash_fix_veh(EXCEPTION_POINTERS* e) {
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    static uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
+    CONTEXT* c = e->ContextRecord;
+    uintptr_t rip = c->Rip;
+    if (rip == base + 0x411CE2 && c->Rax == 0) {
+        InterlockedIncrement(&g_fix_counts[0]);
+        c->Rip = base + 0x411D57;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (rip == base + 0x79CA22 && c->Rdi == 0) {
+        InterlockedIncrement(&g_fix_counts[1]);
+        c->Rip = base + 0x79CD69;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (rip >= base + 0x525F60 && rip < base + 0x526181) {
+        DWORD64 img = 0;
+        if (PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(rip, &img, nullptr)) {
+            PVOID hd = nullptr; DWORD64 est = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, img, rip, fe, c, &hd, &est, nullptr);
+            c->Rax = 0;
+            InterlockedIncrement(&g_fix_counts[2]);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 static std::atomic<int> g_spawn_slot{-1};      // pending body spawn (engine_tick runs it at g_spawn_at)
 static std::atomic<uint64_t> g_spawn_at{0};
 static std::atomic<bool> g_spawn_force{false};  // respawn: spawn even though the slot still has a (dead) actor
@@ -122,6 +156,7 @@ static void install_save_skip(uint8_t* exe) {
 // Session 13: instead it follows in this process (g_level_follow above); the restart is the fallback.
 static int local_slot();
 static void act_run_local(const std::string& args);  // "@act <0|1> <ordinal> <name>"
+static void keyfire_local(const std::string& args);  // "@keyfire <action> <flags> <ordinal> <name>"
 static void act_pending_run();
 static void msg_forget_peers();
 using change_map_t = void(__fastcall*)(const char*);
@@ -206,6 +241,292 @@ static uintptr_t __fastcall save_hook(void* mgr, const char* name) {
     }
     return r;
 }
+// Jump probe: RVA 0x278280 = can_jump(player, float, int) -> bool (derived from disassembly). It reads the class
+// field "min_stamina_for_jump" (class +0x908, class at player+0x1B8) against stamina at player+0x310.
+// Logs, for the player this instance controls, every result change and a false result at most once per 2 s.
+using can_jump_fn = char(__fastcall*)(uint8_t*, float, int);
+static can_jump_fn g_can_jump_orig = nullptr;
+static void jump_probe_text(char* b, size_t n, uint8_t* exe, uint8_t* p, float a, int c, char r) {
+    __try {
+        int c1 = ((int(__fastcall*)(uint8_t*))(exe + 0x2788B0))(p);
+        void** h = *(void***)(p + 0x1298);
+        uint8_t* cls = *(uint8_t**)(p + 0x1B8);
+        int c2 = ((int(__fastcall*)(uint8_t*))(exe + 0x262910))(p);
+        snprintf(b, n, "jump: can=%d id=%X a=%.3f c=%d f2788B0=%d h1298=%p/%p t16DC=%.3f(>%.3f) fl1348=%X "
+                 "stamina=%.3f min=%.3f f262910=%d hp=%.3f", r, *(uint16_t*)(p + 0x108), a, c, c1, h, h ? *h : nullptr,
+                 *(float*)(p + 0x16DC), *(float*)(exe + 0xE68E28), *(uint32_t*)(p + 0x1348), *(float*)(p + 0x310),
+                 cls ? *(float*)(cls + 0x908) : -1.f, c2, *(float*)(p + 0x308));
+    } __except (EXCEPTION_EXECUTE_HANDLER) { snprintf(b, n, "jump: can=%d (probe fault)", r); }
+}
+static char __fastcall can_jump_hook(uint8_t* p, float a, int c) {
+    char r = g_can_jump_orig(p, a, c);
+    static char last = -1;
+    static ULONGLONG last_ms = 0;
+    uint8_t* exe = (uint8_t*)GetModuleHandleA(nullptr);
+    uint8_t* lvl = *(uint8_t**)(exe + 0xFBD820);
+    if (!lvl || *(uint8_t**)(lvl + 0x38) != p) return r;
+    ULONGLONG now = GetTickCount64();
+    if (r == last && (r || now - last_ms < 2000)) return r;
+    last = r; last_ms = now;
+    char b[400];
+    jump_probe_text(b, sizeof(b), exe, p, a, c, r);
+    LOG_INFO(b);
+    return r;
+}
+#if 0
+    {
+        int c1 = ((int(__fastcall*)(uint8_t*))(exe + 0x2788B0))(p);
+        void** h = *(void***)(p + 0x1298);
+        uint8_t* cls = *(uint8_t**)(p + 0x1B8);
+        int c2 = ((int(__fastcall*)(uint8_t*))(exe + 0x262910))(p);
+        snprintf(b, sizeof(b), "jump: can=%d id=%X a=%.3f c=%d f2788B0=%d h1298=%p/%p t16DC=%.3f(>%.3f) fl1348=%X "
+                 "stamina=%.3f min=%.3f f262910=%d hp=%.3f", r, *(uint16_t*)(p + 0x108), a, c, c1, h, h ? *h : nullptr,
+                 *(float*)(p + 0x16DC), *(float*)(exe + 0xE68E28), *(uint32_t*)(p + 0x1348), *(float*)(p + 0x310),
+                 cls ? *(float*)(cls + 0x908) : -1.f, c2, *(float*)(p + 0x308));
+    }
+#endif
+
+// Jump probe 2: RVA 0x276C10(player, input flags = player+0x134C, out*, float, ...) is the movement-state step
+// that calls can_jump only when (flags & 0x40) and the mode nibble ((*(*(player+0x4F8)+8)+0x98) >> 8) & 0xF != 4.
+// Logs the local player's input flags and mode whenever they change (max 300 lines).
+using move_step_fn = char(__fastcall*)(uint8_t*, uint32_t, uint32_t*, float, void*);
+static move_step_fn g_move_step_orig = nullptr;
+static int move_mode_of(uint8_t* p) {
+    __try {
+        uint8_t* a = *(uint8_t**)(p + 0x4F8);
+        if (!a) return -1;
+        uint8_t* b = *(uint8_t**)(a + 8);
+        return b ? (int)((*(uint32_t*)(b + 0x98) >> 8) & 0xF) : -2;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return -3; }
+}
+static char __fastcall move_step_hook(uint8_t* p, uint32_t flags, uint32_t* out, float f, void* x) {
+    static uint32_t last_flags = 0xFFFFFFFF; static int last_mode = -9, lines = 0;
+    int mode = move_mode_of(p);
+    if ((flags != last_flags || mode != last_mode) && lines < 300) {
+        last_flags = flags; last_mode = mode; ++lines;
+        char b[160];
+        snprintf(b, sizeof(b), "jump2: id=%X input=%X (jump bit %d) mode=%d state=%X", *(uint16_t*)(p + 0x108), flags,
+                 (flags & 0x40) ? 1 : 0, mode, out ? *out : 0);
+        LOG_INFO(b);
+    }
+    return g_move_step_orig(p, flags, out, f, x);
+}
+
+// Jump probe 3: RVA 0x273CA0(this = player+0xE20, action, a3, a4, a5) is the player's key-down handler; the jump
+// action ends at RVA 0x2744FB (or [this+0x52C], 0x40 = player+0x134C). Logs every call: action, args, and the
+// input flags before/after (max 400 lines), to compare the space key on the host and on the client.
+using key_fn = char(__fastcall*)(uint8_t*, int, int, int, int);
+static key_fn g_key_orig = nullptr;
+static char __fastcall key_hook(uint8_t* self, int action, int a3, int a4, int a5) {
+    static int lines = 0;
+    uint32_t before = *(uint32_t*)(self + 0x52C);
+    char r = g_key_orig(self, action, a3, a4, a5);
+    uint32_t after = *(uint32_t*)(self + 0x52C);
+    if (lines < 400 && action != 0) {
+        ++lines;
+        char b[160];
+        snprintf(b, sizeof(b), "jump3: key id=%X action=%d(0x%X) a3=%d a4=%d a5=%d input %X -> %X",
+                 *(uint16_t*)(self - 0xE20 + 0x108), action, action, a3, a4, a5, before, after);
+        LOG_INFO(b);
+    }
+    return r;
+}
+
+// Use probe (2026-12-08): E = action 0x23. RVA 0x2766B0(player, action, flags, a4) -> bool handled tries, in order:
+// level vtbl+0x148 (script/level), the hands' handler, RVA 0x3633B0 (obj from player+0x1298), RVA 0x396010
+// (player+0x12A8). Logs which one takes the press, for each body, on both sides.
+using act4_fn = char(__fastcall*)(uint8_t*, int, int, int);
+using lvl_act_fn = int(__fastcall*)(uint8_t*, int, int, int, void*, int);
+static act4_fn g_use_orig = nullptr, g_use_a_orig = nullptr, g_use_b_orig = nullptr;
+static lvl_act_fn g_lvl_act_orig = nullptr;
+static uint8_t* controlled();
+static int g_use_lines = 0;
+static thread_local int t_use_depth = 0;
+static void use_log(const char* what, uint8_t* obj, int action, int flags, int r) {
+    if (g_use_lines >= 200) return;
+    ++g_use_lines;
+    char b[200];
+    snprintf(b, sizeof(b), "use: %s obj=%p action=0x%X flags=%X -> %d (depth %d)", what, obj, action, flags, r, t_use_depth);
+    LOG_INFO(b);
+}
+static void list_listeners_text(char* b, size_t cap, const char* name, uint8_t* arr, int n);
+static void list_listeners(const char* name, uint8_t* arr, int n) {
+    char b[600];
+    list_listeners_text(b, sizeof(b), name, arr, n);
+    LOG_INFO(b);
+}
+static void list_listeners_text(char* b, size_t cap, const char* name, uint8_t* arr, int n) {
+    uint8_t* exe = (uint8_t*)GetModuleHandleA(nullptr);
+    int len = snprintf(b, cap, "use: %s n=%d:", name, n);
+    __try {
+        for (int i = 0; i < n && i < 40 && len < (int)cap - 20; ++i) {
+            uint8_t* o = *(uint8_t**)(arr + i * 8);
+            uint8_t* f = o ? **(uint8_t***)o : nullptr;
+            len += snprintf(b + len, cap - len, " %llX", (unsigned long long)(f ? f - exe : 0));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { len += snprintf(b + len, cap - len, " <fault>"); }
+}
+static int __fastcall lvl_act_hook(uint8_t* lvl, int action, int flags, int a4, void* who, int a6) {
+    static int dumps = 0;
+    if (action == 0x23 && (flags & 1) && dumps < 6) {
+        ++dumps;
+        list_listeners("level list A", *(uint8_t**)(lvl + 0x2A570), *(uint16_t*)(lvl + 0x2A57A));
+        list_listeners("level list B", *(uint8_t**)(lvl + 0x200), *(uint16_t*)(lvl + 0x20A));
+    }
+    int r = g_lvl_act_orig(lvl, action, flags, a4, who, a6);
+    if (action == 0x23 && t_use_depth) use_log("level+0x148", lvl, action, flags, r);
+    return r;
+}
+static char __fastcall use_a_hook(uint8_t* o, int action, int flags, int a4) {
+    char r = g_use_a_orig(o, action, flags, a4);
+    if (action == 0x23) use_log("0x3633B0", o, action, flags, r);
+    return r;
+}
+// Same loop as RVA 0x396010: list {u64* arr @+8, u16 n @+0x12}; each entry's (+0x160) vtbl[0](action, flags, a4);
+// stops at the first that takes it. Done here to log which handler (class RVA) takes the E press.
+using sub_fn = char(__fastcall*)(uint8_t*, int, int, int);
+static char __fastcall use_b_hook(uint8_t* o, int action, int flags, int a4) {
+    if (action != 0x23) return g_use_b_orig(o, action, flags, a4);
+    uint8_t* exe = (uint8_t*)GetModuleHandleA(nullptr);
+    uint8_t** arr = *(uint8_t***)(o + 8);
+    int n = *(uint16_t*)(o + 0x12);
+    char r = 0;
+    char b[700];
+    int len = snprintf(b, sizeof(b), "use: list n=%d:", n);
+    for (int i = 0; i < n; ++i) {
+        uint8_t* h = arr[i] + 0x160;
+        sub_fn fn = **(sub_fn**)h;
+        char ri = fn(h, action, flags, a4);
+        if (len < 660) len += snprintf(b + len, sizeof(b) - len, " %llX=%d", (unsigned long long)((uint8_t*)fn - exe), ri);
+        if (ri) { r = 1; break; }
+    }
+    if (g_use_lines < 200) LOG_INFO(b);
+    if (action == 0x23) use_log("0x396010", o, action, flags, r);
+    return r;
+}
+static char __fastcall use_hook(uint8_t* player, int action, int flags, int a4) {
+    if (action == 0x23 && !g_lvl_act_orig) {
+        uint8_t* lvl = *(uint8_t**)((uint8_t*)GetModuleHandleA(nullptr) + 0xFBD820);
+        if (lvl) {
+            void* fn = (*(void***)lvl)[0x148 / 8];
+            if (MH_CreateHook(fn, (LPVOID)&lvl_act_hook, (LPVOID*)&g_lvl_act_orig) == MH_OK && MH_EnableHook(fn) == MH_OK) {
+                char b[96];
+                snprintf(b, sizeof(b), "use: level action hook at RVA 0x%llX", (unsigned long long)((uint8_t*)fn - (uint8_t*)GetModuleHandleA(nullptr)));
+                LOG_INFO(b);
+            }
+        }
+    }
+    if (action != 0x23) return g_use_orig(player, action, flags, a4);
+    if (g_use_lines < 200) {
+        char b[160];
+        snprintf(b, sizeof(b), "use: press by body %X (controlled=%d) flags=%X a4=%d", *(uint16_t*)(player + 0x108),
+                 player == controlled() ? 1 : 0, flags, a4);
+        LOG_INFO(b);
+    }
+    ++t_use_depth;
+    char r = g_use_orig(player, action, flags, a4);
+    --t_use_depth;
+    use_log("total", player, action, flags, r);
+    // Client: level scripts (item pickups, story buttons) only answer the host's player, so the host replays it.
+    if (player == controlled() && local_slot() >= 1 && (flags == 1 || flags == 2)) {
+        uint8_t f = (uint8_t)flags;
+        engine_msg_send(5 /* MSG_USE */, &f, 1);
+    }
+    return r;
+}
+// Script "key" blocks: RVA 0x40A8C4 adds block+0x90 to the level's key listeners (level+0x2A570), RVA 0x40A938
+// removes it; the listener (RVA 0x40A69C) fires when *who == its linked entity and the action matches.
+using blk_fn = void(__fastcall*)(uint8_t*);
+static blk_fn g_blk_reg_orig = nullptr, g_blk_unreg_orig = nullptr;
+using lis_fn = char(__fastcall*)(uint8_t*, int, int, uint64_t*, int);
+static lis_fn g_lis_orig = nullptr;
+static int g_blk_lines = 0;
+static void blk_log(const char* what, uint8_t* blk, void* ret) {
+    uint8_t* exe = (uint8_t*)GetModuleHandleA(nullptr);
+    uintptr_t rva = (uint8_t*)ret - exe;
+    if (rva == 0x752CC5 || rva == 0x752D25 || rva == 0x752B39 || rva == 0x752B64) return;  // level load/unload bursts
+    if (g_blk_lines++ >= 400) return;
+    uint8_t* lvl = *(uint8_t**)(exe + 0xFBD820);
+    char b[200];
+    snprintf(b, sizeof(b), "keyblk: %s blk=%p mode=%d action=0x%X from RVA 0x%llX (listeners %d)", what, blk, blk[0x60],
+             *(int*)(blk + 0x90 + 0x40), (unsigned long long)((uint8_t*)ret - exe), lvl ? *(uint16_t*)(lvl + 0x2A57A) : -1);
+    LOG_INFO(b);
+}
+static void __fastcall blk_reg_hook(uint8_t* blk) { g_blk_reg_orig(blk); blk_log("on ", blk, _ReturnAddress()); }
+static void __fastcall blk_unreg_hook(uint8_t* blk) { g_blk_unreg_orig(blk); blk_log("off", blk, _ReturnAddress()); }
+static void keyfire_forward(uint8_t* blk, int action, int flags);
+static char __fastcall lis_hook(uint8_t* lis, int action, int flags, uint64_t* who, int f2) {
+    char r = g_lis_orig(lis, action, flags, who, f2);
+    // Host: a key block fired (our press or the partner's replayed one); the client runs the same block, so doors,
+    // pickups etc. happen on its side too. Same condition as the listener's own fire call (RVA 0x40A737).
+    if (r && f2 == 0 && local_slot() < 1 && engine_hosting()) keyfire_forward(lis - 0x90, action, flags);
+    if (action == 0x23 && (flags & 1) && g_blk_lines++ < 400) {
+        char b[160];
+        snprintf(b, sizeof(b), "keyblk: listener blk=%p wants 0x%X who=%llX -> %d", lis - 0x90, *(int*)(lis + 0x40),
+                 (unsigned long long)(who ? *who : 0), r);
+        LOG_INFO(b);
+    }
+    return r;
+}
+// Host, game thread: the partner's E press, run as if our own player pressed it.
+static void remote_use(int flags) {
+    uint8_t* p = controlled();
+    if (!p || !g_use_orig || (flags != 1 && flags != 2)) return;
+    char r = g_use_orig(p, 0x23, flags, 18);
+    char b[96];
+    snprintf(b, sizeof(b), "use: partner's E replayed (flags=%d) -> %d", flags, r);
+    LOG_INFO(b);
+}
+static uint8_t* controlled();
+// PvP off (2026-12-08): RVA 0x21EB60(owner, hit*, float* health) subtracts hit+0x14 from the health float
+// (found with a hardware watch on the host's health: every shot of the partner wrote -0.10 here). If the health
+// belongs to a player body (any net slot's actor) and the hit carries another player's entity id (u16 anywhere in
+// the first 0x40 bytes; the exact field is not known yet), the damage is dropped. Logs the first 40 player hits.
+static uint8_t* entity_by_id(unsigned id);
+using hit_hp_fn = void(__fastcall*)(uint8_t*, uint8_t*, float*);
+static hit_hp_fn g_hit_hp_orig = nullptr;
+static bool g_pvp = false;  // false = players can't hurt each other
+static int ptr_ref_offset(uint8_t* obj, uint8_t* target) {
+    if ((uintptr_t)obj < 0x10000) return -1;
+    __try {
+        for (int o = 0; o < 0x800; o += 8) if (*(uint8_t**)(obj + o) == target) return o;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return -1;
+}
+static void __fastcall hit_hp_hook(uint8_t* owner, uint8_t* hit, float* hp) {
+    if (g_players && hit && hp) {
+        int n = g_players->size, target = -1;
+        uint16_t ids[8] = {};
+        for (int i = 0; i < n && i < 8; ++i) {
+            ids[i] = *(uint16_t*)((uint8_t*)g_players->array + i * 0x70 + 0x64);
+            uint8_t* e = ids[i] != 0xFFFF ? entity_by_id(ids[i]) : nullptr;
+            if (e && (float*)(e + 0x308) == hp) target = i;
+        }
+        if (target >= 0) {
+            // hit+0 holds the attacker object (the shooter's entity, or an object - e.g. a weapon - that points to it)
+            int from = -1, at = -1;
+            uint8_t* src = *(uint8_t**)hit;
+            for (int i = 0; i < n && i < 8 && from < 0; ++i) {
+                if (i == target || ids[i] == 0xFFFF) continue;
+                uint8_t* e = entity_by_id(ids[i]);
+                if (!e) continue;
+                if (src == e) { from = i; at = 0; }
+                else { int o = ptr_ref_offset(src, e); if (o >= 0) { from = i; at = 0x1000 + o; } }
+            }
+            static int lines = 0;
+            if (lines++ < 40) {
+                char b[300];
+                int len = snprintf(b, sizeof(b), "pvp: hit on slot %d dmg=%.3f from slot %d (id at +0x%X)%s hit:", target,
+                                   *(float*)(hit + 0x14), from, at, from >= 0 && !g_pvp ? " BLOCKED" : "");
+                for (int k = 0; k < 0x40 && len < 290; k += 4) len += snprintf(b + len, sizeof(b) - len, " %08X", *(uint32_t*)(hit + k));
+                LOG_INFO(b);
+            }
+            if (from >= 0 && !g_pvp) return;
+        }
+    }
+    g_hit_hp_orig(owner, hit, hp);
+}
+
 static void install_save_hook() {
     static bool done = false;
     uint8_t* exe = (uint8_t*)GetModuleHandleA(nullptr);
@@ -226,7 +547,43 @@ static void install_save_hook() {
         MH_EnableHook(exe + 0x3CA400) == MH_OK)
         LOG_INFO("engine: level player data guard installed");
     else LOG_ERROR("engine: level player data guard failed");
-    bool ok = MH_CreateHook(fn, (LPVOID)&save_hook, (LPVOID*)&g_save_orig) == MH_OK && MH_EnableHook(fn) == MH_OK;
+    if (memcmp(exe + 0x278280, "\x48\x89\x5C\x24\x08\x48\x89\x74\x24\x10\x57", 11) == 0 &&
+        MH_CreateHook(exe + 0x278280, (LPVOID)&can_jump_hook, (LPVOID*)&g_can_jump_orig) == MH_OK &&
+        MH_EnableHook(exe + 0x278280) == MH_OK)
+        LOG_INFO("engine: jump probe installed");
+    else LOG_ERROR("engine: jump probe failed");
+    if (memcmp(exe + 0x276C10, "\x48\x89\x5C\x24\x18", 5) == 0 &&
+        MH_CreateHook(exe + 0x276C10, (LPVOID)&move_step_hook, (LPVOID*)&g_move_step_orig) == MH_OK &&
+        MH_EnableHook(exe + 0x276C10) == MH_OK)
+        LOG_INFO("engine: jump probe 2 installed");
+    else LOG_ERROR("engine: jump probe 2 failed");
+    if (memcmp(exe + 0x21EB60, "\xF3\x41\x0F\x10\x18\x0F\x28\xD3", 8) == 0 &&
+        MH_CreateHook(exe + 0x21EB60, (LPVOID)&hit_hp_hook, (LPVOID*)&g_hit_hp_orig) == MH_OK &&
+        MH_EnableHook(exe + 0x21EB60) == MH_OK)
+        LOG_INFO("engine: pvp-off hook installed");
+    else LOG_ERROR("engine: pvp-off hook failed");
+    if (memcmp(exe + 0x273CA0, "\x48\x89\x5C\x24\x08\x44\x89\x4C\x24\x20", 10) == 0 &&
+        MH_CreateHook(exe + 0x273CA0, (LPVOID)&key_hook, (LPVOID*)&g_key_orig) == MH_OK &&
+        MH_EnableHook(exe + 0x273CA0) == MH_OK)
+        LOG_INFO("engine: jump probe 3 installed");
+    else LOG_ERROR("engine: jump probe 3 failed");
+    {
+        struct { uint32_t rva; LPVOID hook; LPVOID* orig; const char* bytes; int n; } u[] = {
+            {0x2766B0, (LPVOID)&use_hook, (LPVOID*)&g_use_orig, "\x48\x89\x5C\x24\x08", 5},
+            {0x3633B0, (LPVOID)&use_a_hook, (LPVOID*)&g_use_a_orig, "\x40\x53\x48\x83\xEC\x20", 6},
+            {0x396010, (LPVOID)&use_b_hook, (LPVOID*)&g_use_b_orig, "\x48\x89\x5C\x24\x08", 5},
+            {0x40A8C4, (LPVOID)&blk_reg_hook, (LPVOID*)&g_blk_reg_orig, "\x48\x83\xEC\x28\x80\x79\x60\x01", 8},
+            {0x40A938, (LPVOID)&blk_unreg_hook, (LPVOID*)&g_blk_unreg_orig, "\x40\x53\x48\x83\xEC\x20", 6},
+            {0x40A69C, (LPVOID)&lis_hook, (LPVOID*)&g_lis_orig, "\x48\x89\x5C\x24\x10", 5},
+        };
+        for (auto& h : u) {
+            bool ok = memcmp(exe + h.rva, h.bytes, h.n) == 0 && MH_CreateHook(exe + h.rva, h.hook, h.orig) == MH_OK &&
+                      MH_EnableHook(exe + h.rva) == MH_OK;
+            char b[80];
+            snprintf(b, sizeof(b), "engine: use probe 0x%X %s", h.rva, ok ? "installed" : "FAILED");
+            LOG_INFO(b);
+        }
+    }    bool ok =MH_CreateHook(fn, (LPVOID)&save_hook, (LPVOID*)&g_save_orig) == MH_OK && MH_EnableHook(fn) == MH_OK;
     char b[96];
     snprintf(b, sizeof(b), "engine: save hook at RVA 0x%llX %s", (unsigned long long)((uint8_t*)fn - exe), ok ? "ok" : "FAILED");
     LOG_INFO(b);
@@ -275,9 +632,18 @@ static std::atomic<int> g_level_loads{0};  // "loading content\maps\<level>\leve
 
 // Name of an entity (+0x110 -> string object, chars at +0x14); "?" if unreadable. Diagnostics only.
 static const char* entity_name(uint8_t* e) {
+    // copies the chars inside __try: a stale entity gave a garbage pointer that crashed the later strlen
+    static thread_local char buf[8][96];
+    static thread_local unsigned k = 0;
+    char* out = buf[k++ & 7];
     __try {
         uint8_t* n = e ? *(uint8_t**)(e + 0x110) : nullptr;
-        return n ? (const char*)n + 0x14 : "?";
+        if (!n) return "?";
+        const char* s = (const char*)n + 0x14;
+        size_t i = 0;
+        for (; i < sizeof(buf[0]) - 1 && s[i]; ++i) out[i] = s[i];
+        out[i] = 0;
+        return out;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return "?"; }
 }
 
@@ -302,7 +668,10 @@ static uint8_t* controlled() {
 static int local_slot() { return g_players ? *(int32_t*)((uint8_t*)g_players - 0x18 + 8) : -1; }
 
 static void __fastcall slog_hook(const char* s) {
-    if (s && strstr(s, "loading content\\maps\\")) ++g_level_loads;
+    if (s && strstr(s, "loading content\\maps\\")) {  // new level: the old level's actors are freed
+        ++g_level_loads;
+        memset(g_seen_actors, 0, sizeof(g_seen_actors));
+    }
     if (s && strstr(s, "loader_finish: mapstate_running")) ++g_level_starts, g_body_ids.reset();  // new level: old body gone
     if (s && g_save_since && strstr(s, "total : gamesave")) save_restore_flag("serialized");
     if (s && !g_wait_hit) {
@@ -779,7 +1148,13 @@ static BOOL WINAPI peek_hook(LPMSG m, HWND h, UINT a, UINT b, UINT r) {
                     if (is_player) sscanf(c.c_str() + 13, "%d", &slot);
                     else { sscanf(c.c_str() + 7, "%x", &src_id); slot = -1; }
                     uint8_t* exe = (uint8_t*)GetModuleHandleA(nullptr);
-                    uint8_t* player = is_player ? g_seen_actors[0] : entity_by_id(src_id);
+                    uint8_t* player = nullptr;
+                    if (is_player) {  // the actor this instance controls now (g_seen_actors[0] can be a stale actor
+                                      // of the previous level after New Game: intro -> next level)
+                        uint8_t* lvl0 = *(uint8_t**)(exe + 0xFBD820);
+                        player = lvl0 ? *(uint8_t**)(lvl0 + 0x38) : nullptr;
+                        if (!player) player = g_seen_actors[0];
+                    } else player = entity_by_id(src_id);
                     void* server = *(void**)(exe + 0xFBD850);
                     bool ok = exe[0x6A9A80] == 0x66 && exe[0x6BA940] == 0x48 && exe[0x6BA941] == 0x8B;
                     char buf[200];
@@ -1240,6 +1615,11 @@ static BOOL WINAPI peek_hook(LPMSG m, HWND h, UINT a, UINT b, UINT r) {
                     }
                     continue;
                 }
+                if (c.rfind("@keyfire ", 0) == 0) { keyfire_local(c.substr(9)); continue; }
+                if (c.rfind("@remote_use ", 0) == 0) {
+                    remote_use(atoi(c.c_str() + 12));
+                    continue;
+                }
                 if (c == "@finish_load") {
                     LOG_INFO("engine: finish_load");
                     memset(g_seen_actors, 0, sizeof(g_seen_actors));  // the menu level has its own actor
@@ -1349,6 +1729,34 @@ void engine_tick() {
         wpn_fix_at = GetTickCount64() + 3000; --wpn_fix_left;
     }
     if (ctl) last_ctl = ctl;
+    // Host: no reload on death while a partner is in the game (an in-process reload crashes in MP, RVA 0x3175A).
+    // When the host's health (entity+0x308) drops under 0.3, refill it and put the host 1.2 m in front of slot 1's
+    // body. A one-shot kill from above 0.3 still goes to the restart in dllmain (engine_host_dead).
+    // 2026-12-08: also while alone in a hosted game (death there reloads in MP and crashes), threshold 0.5 (one hit
+    // can take more than 0.3); the move to the partner only when slot 1 has a body.
+    // Diagnostics (PvP off, 2026-12-08): once a partner body exists, hardware-watch the host's health to find the
+    // damage code (watch_veh logs rip + stack, skips regeneration).
+    static uint8_t* hp_watched = nullptr;
+    if (false && ctl && ctl != hp_watched && local == 0 && engine_hosting() && g_players && g_players->size >= 2 &&
+        *(uint16_t*)((uint8_t*)g_players->array + 0x70 + 0x64) != 0xFFFF && !hp_watched) {
+        hp_watched = ctl;
+        engine_watch_write((uintptr_t)(ctl + 0x308));
+    }
+    static uint64_t revive_at = 0;
+    if (ctl && local == 0&& g_mp_flag && *g_mp_flag && engine_hosting() && GetTickCount64() - revive_at > 1000) {
+        float hp = *(float*)(ctl + 0x308);
+        bool partner = g_players && g_players->size >= 2 &&
+                       *(uint16_t*)((uint8_t*)g_players->array + 0x70 + 0x64) != 0xFFFF;
+        if (hp > 0 && hp < 0.5f) {
+            *(float*)(ctl + 0x308) = 1.0f;
+            *(float*)(ctl + 0x310) = 1.0f;  // stamina
+            if (partner) engine_exec("@goto s1 1.2");
+            revive_at = GetTickCount64();
+            char b[96];
+            snprintf(b, sizeof(b), "engine: host revived next to the partner (hp was %.2f)", hp);
+            LOG_INFO(b);
+        }
+    }
     // Host: respawn a joiner whose body died (health float entity+0x308 <= 0), 5 s after death.
     // shortcut: fixed 5 s, respawns on the host's spot; upgrade with a respawn point / delay setting.
     static uint64_t dead_since[8] = {};
@@ -1589,6 +1997,7 @@ static bool install_player_slot_fix() {
         LOG_INFO("engine: no-player guard installed");
     else LOG_ERROR("engine: no-player guard pattern not found");
     AddVectoredExceptionHandler(0, av_veh);  // diagnostics only, see av_veh
+    AddVectoredExceptionHandler(1, crash_fix_veh);  // known single-player-assumption crashes, skipped
     auto ac = find("40 53 56 57 48 83 EC 20 48 8B B9 88 00 00 00 48 8B F1 48 85 FF 0F 84 ? ? ? ? 48 81 C1 80 01");
     if (ac && MH_CreateHook((LPVOID)*ac, (LPVOID)&ammo_count_hook, (LPVOID*)&g_ammo_count_orig) == MH_OK &&
         MH_EnableHook((LPVOID)*ac) == MH_OK)
@@ -1661,7 +2070,7 @@ static std::atomic<uint64_t> g_sends{0};
 // Packet = kMsgMagic (4 bytes) + u8 type + payload. Reliable. Peers = the ones the engine itself sends to.
 // shortcut: no message before the engine's first send to a peer; fine, the engine sends every net frame.
 static const uint8_t kMsgMagic[4] = {0xFE, 'M', 'C', '1'};
-enum : uint8_t { MSG_PING = 1, MSG_PONG = 2, MSG_ACT = 3, MSG_LEVEL = 4 };
+enum : uint8_t { MSG_PING = 1, MSG_PONG = 2, MSG_ACT = 3, MSG_LEVEL = 4, MSG_USE = 5, MSG_KEYFIRE = 6 };
 static std::mutex g_msg_mtx;
 static std::vector<std::vector<uint8_t>> g_msg_out;  // queued by engine_msg_send, sent from peer_send_hook
 static void* g_msg_peers[4] = {};                    // only touched on the net thread (send/service hooks)
@@ -1745,6 +2154,15 @@ static void msg_handle(void* peer, const uint8_t* p, size_t len) {
         if (g_act_pending.size() < 1024)
             g_act_pending.push_back("@act " + std::to_string(body[0]) + " " + std::to_string(*(const uint16_t*)(body + 1)) +
                                     " " + std::string((const char*)body + 3, n - 3));
+    } else if (type == MSG_KEYFIRE && n >= 7 && !g_level_follow) {  // client: {u32 action; u8 flags; u16 ord; name}
+        std::lock_guard<std::mutex> lk(g_msg_mtx);
+        if (g_act_pending.size() < 1024)
+            g_act_pending.push_back("@keyfire " + std::to_string(*(const uint32_t*)body) + " " + std::to_string(body[4]) + " " +
+                                    std::to_string(*(const uint16_t*)(body + 5)) + " " + std::string((const char*)body + 7, n - 7));
+    } else if (type == MSG_USE && n >= 1) {  // host: the partner pressed/released E; replay it as our own press
+        static int use_logged = 0;
+        if (use_logged++ < 40) LOG_INFO("coopmsg use from partner flags=" + std::to_string(body[0]));
+        engine_exec("@remote_use " + std::to_string(body[0]));
     } else if (logged++ < 20) {
         LOG_INFO("coopmsg unknown type=" + std::to_string(type) + " len=" + std::to_string(len));
     }
@@ -1916,11 +2334,24 @@ static std::atomic<int> g_watch_hits{0};
 static LONG CALLBACK watch_veh(EXCEPTION_POINTERS* e) {
     if (e->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !(e->ContextRecord->Dr6 & 1))
         return EXCEPTION_CONTINUE_SEARCH;
-    if (g_watch_hits++ < 8) {
-        uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
-        char buf[160];
-        sprintf_s(buf, "watch: write to %p by rip RVA 0x%llX (value now %u) tid %lu", (void*)g_watch_addr,
-                  (unsigned long long)(e->ContextRecord->Rip - base), *(uint32_t*)g_watch_addr, GetCurrentThreadId());
+    uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
+    uintptr_t rva = e->ContextRecord->Rip - base;
+    // health watch: skip the regeneration write (RVA 0x5286EB, trap reports the next instruction 0x5286F4)
+    // and writes that keep the same value (RVA 0x21EAB4 rewrites 1.0 every frame)
+    static uint32_t last_val = 0xFFFFFFFF;
+    uint32_t val = *(uint32_t*)g_watch_addr;
+    bool same = val == last_val;
+    last_val = val;
+    if (rva != 0x5286F4 && !same && g_watch_hits++ < 30) {
+        char buf[400];
+        int len = sprintf_s(buf, "watch: write to %p by rip RVA 0x%llX (value now %u = %.3f) tid %lu stack:",
+                            (void*)g_watch_addr, (unsigned long long)rva, *(uint32_t*)g_watch_addr,
+                            *(float*)g_watch_addr, GetCurrentThreadId());
+        uintptr_t* sp = (uintptr_t*)e->ContextRecord->Rsp;
+        for (int i = 0, found = 0; i < 200 && found < 8 && len < 380; ++i)
+            if (sp[i] > base && sp[i] < base + 0x1100000) {
+                len += snprintf(buf + len, sizeof(buf) - len, " %llX", (unsigned long long)(sp[i] - base)); ++found;
+            }
         LOG_INFO(buf);
     }
     e->ContextRecord->Dr6 = 0;
@@ -1994,6 +2425,9 @@ struct ActInfo { std::string name; uint16_t ord; };
 static std::unordered_map<uint8_t*, ActInfo> g_act_name;               // block object -> registered name, ordinal
 static std::unordered_map<std::string, uint8_t*> g_act_key;            // "name#ordinal" -> block object (this level)
 static std::unordered_map<std::string, uint16_t> g_act_count;          // name -> blocks created so far (this level)
+static std::unordered_map<uint8_t*, ActInfo> g_kb_name;                // every block -> name, ordinal (this level)
+static std::unordered_map<std::string, uint8_t*> g_kb_key;
+static std::unordered_map<std::string, uint16_t> g_kb_count;
 static int g_act_level = -1;                                           // g_level_loads when they were made
 static std::unordered_map<uintptr_t, act_slot_t> g_act_orig;           // &vtable slot -> original function
 static std::atomic<int> g_act_logged{0};
@@ -2070,14 +2504,20 @@ static uint8_t* __fastcall block_create_hook(void* owner, uint8_t** stream, uint
                  no ? *(unsigned long long*)(no + 16) : 0, no ? *(unsigned long long*)(no + 24) : 0);
         LOG_INFO(b);
     }
-    if (name.rfind("actions/", 0) != 0) return obj;
     std::lock_guard<std::mutex> lk(g_act_mtx);
     if (g_level_loads != g_act_level) {  // first block of a new level load: forget the old level's blocks
         g_act_level = g_level_loads;
         g_act_name.clear(); g_act_key.clear(); g_act_count.clear();
+        g_kb_name.clear(); g_kb_key.clear(); g_kb_count.clear();
         std::lock_guard<std::mutex> lk2(g_msg_mtx);
         g_act_log.clear();
     }
+    if (!name.empty()) {  // every block, for the key-block forwarding (keyfire)
+        uint16_t kord = g_kb_count[name]++;
+        g_kb_name[obj] = {name, kord};
+        g_kb_key[name + "#" + std::to_string(kord)] = obj;
+    }
+    if (name.rfind("actions/", 0) != 0) return obj;
     uint16_t ord = g_act_count[name]++;
     g_act_name[obj] = {name, ord};
     g_act_key[name + "#" + std::to_string(ord)] = obj;
@@ -2091,6 +2531,41 @@ static uint8_t* __fastcall block_create_hook(void* owner, uint8_t** stream, uint
     return obj;
 }
 
+static void keyfire_forward(uint8_t* blk, int action, int flags) {
+    std::string name;
+    uint16_t ord = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_act_mtx);
+        auto it = g_kb_name.find(blk);
+        if (it == g_kb_name.end()) return;
+        name = it->second.name; ord = it->second.ord;
+    }
+    std::vector<uint8_t> body(7);
+    *(uint32_t*)body.data() = (uint32_t)action;
+    body[4] = (uint8_t)flags;
+    *(uint16_t*)(body.data() + 5) = ord;
+    body.insert(body.end(), name.begin(), name.end());
+    engine_msg_send(MSG_KEYFIRE, body.data(), body.size());
+    static int logged = 0;
+    if (logged++ < 100) LOG_INFO("keyfire sent '" + name + "'#" + std::to_string(ord) + " action=" + std::to_string(action) + " flags=" + std::to_string(flags));
+}
+// Client, game thread: fire our block with the same name + ordinal like the listener does: blk->vtbl[0x1A0](action, flags).
+static void keyfire_local(const std::string& args) {
+    int action = 0, flags = 0, ord = 0, used = 0;
+    if (sscanf_s(args.c_str(), "%d %d %d %n", &action, &flags, &ord, &used) < 3 || !used) return;
+    std::string name = args.substr(used);
+    uint8_t* blk = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_act_mtx);
+        auto it = g_kb_key.find(name + "#" + std::to_string(ord));
+        if (it != g_kb_key.end() && g_kb_name.count(it->second)) blk = it->second;
+    }
+    static int logged = 0;
+    if (logged++ < 100) LOG_INFO("keyfire got '" + name + "'#" + std::to_string(ord) + (blk ? "" : " (no such block here)") + " (not run: crashed the client 2026-12-08)");
+    if (!blk || true) return;
+    using fire_fn = void(__fastcall*)(uint8_t*, int, int);
+    ((fire_fn)(*(void***)blk)[0x1A0 / 8])(blk, action, flags);
+}
 // Client: queue the host's forwarded script actions on the game thread (exec queue).
 static void act_pending_run() {
     std::vector<std::string> acts;
@@ -2105,6 +2580,8 @@ static void act_run_local(const std::string& args) {
     int on = 0, ord = 0, used = 0;
     if (sscanf_s(args.c_str(), "%d %d %n", &on, &ord, &used) < 2 || !used) return;
     std::string name = args.substr(used);
+    // 2026-12-08: the client crashed twice right after a forwarded "subj show" (host opened a box/locker); skip it.
+    if (name.find("subj show") != std::string::npos) { LOG_INFO("act forwarded " + name + "#" + std::to_string(ord) + " skipped"); return; }
     uint8_t* obj = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_act_mtx);
@@ -2239,7 +2716,8 @@ static std::string slots_str() {
 }
 
 std::string engine_stats() {
-    return "engine_mp=" + std::to_string(g_mp_flag ? *g_mp_flag : -1) +
+    return "fixes=" + std::to_string(g_fix_counts[0]) + "/" + std::to_string(g_fix_counts[1]) + "/" +
+           std::to_string(g_fix_counts[2]) + " engine_mp=" + std::to_string(g_mp_flag ? *g_mp_flag : -1) +
            " netframes=" + std::to_string(g_netframes.load()) +
            " players=" + std::to_string(g_players ? g_players->size : -1) +
            " service_calls=" + std::to_string(g_service_calls.load()) + " sends=" + std::to_string(g_sends.load()) +
@@ -2258,6 +2736,7 @@ bool engine_host_dead() {
 bool engine_client_in_session() {
     return !g_host_gone && g_mp_flag && (*g_mp_flag || g_save_since) && local_slot() >= 1 && g_players->size >= 2 && controlled();
 }
+bool engine_client_connected() { return g_players && local_slot() >= 1 && g_players->size >= 2; }
 bool engine_checkpoint_saved() { return g_checkpoint_saved; }
 bool engine_level_following() { return g_level_follow; }
 bool engine_level_ready() { return g_level_ready.exchange(false); }
