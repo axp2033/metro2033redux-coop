@@ -98,7 +98,7 @@ public:
                         // both bodies spawn on one spot (the client then sees the host's gun inside its own view):
                         // once our body arrives, step 1.2 m in front of the host (open in Hunter and l19; behind the
                         // Hunter start is a wall)
-                        ";@wait_log pid== 60;@wait 1;@goto s0 1.2;@place right";
+                        ";@wait_log pid== 60;@wait 1;@goto s0 0.5;@place right";  // 0.5: 1.2 put the client behind walls (2026-12-13)
             if (!macro.empty()) {
                 if (pos_ > cmds_.size()) pos_ = cmds_.size();  // macro was the last command
                 cmds_.insert(pos_, macro + ";");
@@ -251,6 +251,8 @@ static DWORD WINAPI main_thread(LPVOID) {
             if (!dead_since) dead_since = now;
             if (now - dead_since > 4000) {
                 const char* save = engine_checkpoint_saved() ? "coop_auto_save" : "coop_session";
+                if (GetEnvironmentVariableA("METRO_COOP_TEST", nullptr, 0))  // test copies save under coop_test_*
+                    save = engine_checkpoint_saved() ? "coop_test_auto_save" : "coop_test_session";
                 LOG_INFO(std::string("host died: restarting from ") + save);
                 SetEnvironmentVariableA("METRO_COOP_LOAD", save);
                 restart("--host");

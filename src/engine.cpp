@@ -79,6 +79,8 @@ static std::atomic<bool> g_spawn_force{false};  // respawn: spawn even though th
 // client; without one it becomes the network server only if this flag is already 1, else a local-only game.
 // So hosting = "@mp 1" then "server" (no arg).
 static uint8_t* g_mp_flag = nullptr;
+static std::atomic<bool> g_client_left{false};  // host: an ENet peer disconnected (net thread -> engine_tick)
+static std::atomic<uint64_t> g_client_rx_ms{0};  // host: last packet from a client (0 = none / handled)
 static std::atomic<bool> g_host_gone{false};  // client: the host left (ENet disconnect) or changed the level
 // Client: the host changed the level (change_map_cl). Until the host says its new level is ready (MSG_LEVEL), the
 // ENet link stays up for our channel but engine packets are dropped both ways, so neither side applies the other
@@ -229,15 +231,24 @@ static uintptr_t __fastcall save_hook(void* mgr, const char* name) {
     }
     // Checkpoints while hosting go to their own slot so the player's real "auto_save" keeps their own progress
     if (mp && name && !strcmp(name, "auto_save")) name = "coop_auto_save";
+    // Automated tests (METRO_COOP_TEST set by scripts/smoke_loader.ps1): never write a save the player owns.
+    // The mod's own co-op saves too (2026-12-13): coop_session / coop_auto_save -> coop_test_session / coop_test_auto_save,
+    // so test runs never write files the owner's real co-op game would load.
+    static std::string test_name;
+    const char* plain = name;
+    if (name && strncmp(name, "coop_test_", 10) && GetEnvironmentVariableA("METRO_COOP_TEST", nullptr, 0)) {
+        test_name = std::string("coop_test_") + (strncmp(name, "coop_", 5) ? name : name + 5);
+        name = test_name.c_str();
+    }
     // RVA 0x672130 drops a request while +0x1D90 is busy, so only a request that gets queued clears the flag
     int busy = *(int*)((uint8_t*)mgr + 0x1D90);
     LOG_INFO(std::string("engine: save '") + (name ? name : "?") + "' mp=" + std::to_string(mp) + " state=" + std::to_string(busy));
-    if (name && !strcmp(name, "coop_session")) g_checkpoint_saved = false;  // @host: new restart point
+    if (plain && !strcmp(plain, "coop_session")) g_checkpoint_saved = false;  // @host: new restart point
     uintptr_t r = g_save_orig(mgr, name);
     if (mp && !g_save_since && *(int*)((uint8_t*)mgr + 0x1D90) == 1 && busy != 1) {
         *g_mp_flag = 0;
         g_save_since = GetTickCount64();
-        if (name && !strcmp(name, "coop_auto_save")) g_checkpoint_saved = true;
+        if (plain && !strcmp(plain, "coop_auto_save")) g_checkpoint_saved = true;
     }
     return r;
 }
@@ -404,6 +415,8 @@ static char __fastcall use_b_hook(uint8_t* o, int action, int flags, int a4) {
     if (action == 0x23) use_log("0x396010", o, action, flags, r);
     return r;
 }
+static uint8_t* read_ptr(uint8_t* p);
+static uint16_t read_u16(uint8_t* p);
 static char __fastcall use_hook(uint8_t* player, int action, int flags, int a4) {
     if (action == 0x23 && !g_lvl_act_orig) {
         uint8_t* lvl = *(uint8_t**)((uint8_t*)GetModuleHandleA(nullptr) + 0xFBD820);
@@ -429,8 +442,16 @@ static char __fastcall use_hook(uint8_t* player, int action, int flags, int a4) 
     use_log("total", player, action, flags, r);
     // Client: level scripts (item pickups, story buttons) only answer the host's player, so the host replays it.
     if (player == controlled() && local_slot() >= 1 && (flags == 1 || flags == 2)) {
-        uint8_t f = (uint8_t)flags;
-        engine_msg_send(5 /* MSG_USE */, &f, 1);
+        // 2026-12-13: + our body id (the host may still hold old slots of our earlier connections) and, for the
+        // log, what our player has under the crosshair (+0x1298)
+        uint8_t m[3] = {(uint8_t)flags, player[0x108], player[0x109]};
+        engine_msg_send(5 /* MSG_USE */, m, 3);
+        if (flags == 1 && g_use_lines < 200) {
+            uint8_t* tg = read_ptr(player + 0x1298);
+            char b[160];
+            snprintf(b, sizeof(b), "use: client target1298=%p id=%X r=%d", tg, tg ? (unsigned)read_u16(tg + 0x108) : 0xFFFFu, r);
+            LOG_INFO(b);
+        }
     }
     return r;
 }
@@ -469,12 +490,29 @@ static char __fastcall lis_hook(uint8_t* lis, int action, int flags, uint64_t* w
     return r;
 }
 // Host, game thread: the partner's E press, run as if our own player pressed it.
-static void remote_use(int flags) {
-    uint8_t* p = controlled();
-    if (!p || !g_use_orig || (flags != 1 && flags != 2)) return;
+// 2026-12-13: was run with controlled() (the HOST's body): items under the partner's crosshair were never found
+// (-> 0), and gates/wheels near both were worked by the host's body (the host got snapped onto the wheel).
+// Now run with the partner's own body (first net slot that is not ours).
+static uint8_t* entity_by_id(unsigned id);
+static uint8_t* partner_body();
+static uint8_t* read_ptr(uint8_t* p);
+static void remote_use(int flags, unsigned body_id) {
+    uint8_t* p = body_id && body_id != 0xFFFF ? entity_by_id(body_id) : partner_body();
+    if (!p || !g_use_orig || (flags != 1 && flags != 2)) {
+        LOG_INFO("use: partner's E dropped (no partner body)");
+        return;
+    }
+    // Script key listeners (RVA 0x40A69C) resolve an unlinked target with RVA 0x4A3BEC = level+0x38 (THE player)
+    // at the moment of the press, and so do the script actions behind them. So for the partner's press, make the
+    // partner THE player for the duration of the call (game thread), then restore.
+    uint8_t* lvl = *(uint8_t**)((uint8_t*)GetModuleHandleA(nullptr) + 0xFBD820);
+    uint8_t* was = lvl ? *(uint8_t**)(lvl + 0x38) : nullptr;
+    if (lvl) *(uint8_t**)(lvl + 0x38) = p;
     char r = g_use_orig(p, 0x23, flags, 18);
-    char b[96];
-    snprintf(b, sizeof(b), "use: partner's E replayed (flags=%d) -> %d", flags, r);
+    if (lvl) *(uint8_t**)(lvl + 0x38) = was;
+    char b[200];
+    snprintf(b, sizeof(b), "use: partner's E replayed on body %X (flags=%d) -> %d target1298=%p target12A8=%p",
+             *(uint16_t*)(p + 0x108), flags, r, read_ptr(p + 0x1298), read_ptr(p + 0x12A8));
     LOG_INFO(b);
 }
 static uint8_t* controlled();
@@ -493,6 +531,14 @@ static int ptr_ref_offset(uint8_t* obj, uint8_t* target) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
     return -1;
 }
+static uint16_t read_u16(uint8_t* p) {
+    if ((uintptr_t)p < 0x10000) return 0xFFFF;
+    __try { return *(uint16_t*)p; } __except (EXCEPTION_EXECUTE_HANDLER) { return 0xFFFF; }
+}
+static uint8_t* read_ptr(uint8_t* p) {
+    if ((uintptr_t)p < 0x10000) return nullptr;
+    __try { return *(uint8_t**)p; } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
 static void __fastcall hit_hp_hook(uint8_t* owner, uint8_t* hit, float* hp) {
     if (g_players && hit && hp) {
         int n = g_players->size, target = -1;
@@ -506,11 +552,16 @@ static void __fastcall hit_hp_hook(uint8_t* owner, uint8_t* hit, float* hp) {
             // hit+0 holds the attacker object (the shooter's entity, or an object - e.g. a weapon - that points to it)
             int from = -1, at = -1;
             uint8_t* src = *(uint8_t**)hit;
+            // hit+0 is a ref-counted handle whose first qword is the attacker entity + 0xA0 (game code at
+            // rva 0x22B4A5 / 0x32BC10: mov r8,[handle]; lea rdx,[r8-0xA0])
+            uint8_t* who = read_ptr(src);
+            if (who) who -= 0xA0;
             for (int i = 0; i < n && i < 8 && from < 0; ++i) {
                 if (i == target || ids[i] == 0xFFFF) continue;
                 uint8_t* e = entity_by_id(ids[i]);
                 if (!e) continue;
-                if (src == e) { from = i; at = 0; }
+                if (who == e) { from = i; at = 0x2000; }
+                else if (src == e) { from = i; at = 0; }
                 else { int o = ptr_ref_offset(src, e); if (o >= 0) { from = i; at = 0x1000 + o; } }
             }
             static int lines = 0;
@@ -666,6 +717,19 @@ static uint8_t* controlled() {
     return lvl ? *(uint8_t**)(lvl + 0x38) : nullptr;
 }
 static int local_slot() { return g_players ? *(int32_t*)((uint8_t*)g_players - 0x18 + 8) : -1; }
+// The first other player's body (net slot != ours), as in hit_hp_hook: slot entry +0x64 = entity id.
+static uint8_t* partner_body() {
+    if (!g_players) return nullptr;
+    int me = local_slot();
+    // newest slot first (2026-12-13): after a rejoin the old slot's body stays behind; the partner is the new one
+    for (int i = (g_players->size < 8 ? g_players->size : 8) - 1; i >= 0; --i) {
+        if (i == me) continue;
+        uint16_t id = *(uint16_t*)((uint8_t*)g_players->array + i * 0x70 + 0x64);
+        if (id == 0xFFFF) continue;
+        if (uint8_t* e = entity_by_id(id)) return e;
+    }
+    return nullptr;
+}
 
 static void __fastcall slog_hook(const char* s) {
     if (s && strstr(s, "loading content\\maps\\")) {  // new level: the old level's actors are freed
@@ -721,6 +785,7 @@ static std::optional<uintptr_t> find(const char* sig) {
     return std::nullopt;
 }
 
+static void install_test_windowed();
 bool engine_init(const std::string& engine_log_path) {
     auto slog = find("40 53 B8 ? ? ? ? E8 ? ? ? ? 48 2B E0 0F B6 01 45 33 C0");
     auto gc = find("48 83 EC 28 48 8B 05 ? ? ? ? 48 85 C0 0F 85 ? ? ? ? 48 89 5C 24 38 48 89 74 24 40 48 89 7C 24 20 "
@@ -749,9 +814,11 @@ bool engine_init(const std::string& engine_log_path) {
     LOG_INFO(std::string("engine: slog ") + (slog ? "found" : "NOT FOUND") + ", GetConsole " + (gc ? "found" : "NOT FOUND"));
     if (!slog) return false;
 
+    MoveFileExA(engine_log_path.c_str(), (engine_log_path + ".prev").c_str(), MOVEFILE_REPLACE_EXISTING);  // keep the last run (e.g. before a self-restart)
     g_engine_log = _fsopen(engine_log_path.c_str(), "w", _SH_DENYNO);  // shared so tests can read it live
     MH_STATUS st = MH_Initialize();
     if (st != MH_OK && st != MH_ERROR_ALREADY_INITIALIZED) return false;
+    install_test_windowed();  // test copies never go exclusive fullscreen
     if (MH_CreateHook((LPVOID)*slog, (LPVOID)&slog_hook, (LPVOID*)&g_slog_orig) != MH_OK ||
         MH_EnableHook((LPVOID)*slog) != MH_OK) {
         LOG_ERROR("engine: slog hook failed");
@@ -964,6 +1031,47 @@ static void install_item_probes(void** vt, int from, int to) {
     }
 }
 
+// Automated tests (METRO_COOP_TEST): keep_active makes the game believe it has focus, so it re-centres and clips the
+// cursor every frame and the owner can't use the mouse (2026-12-11). In test mode the game may not move or clip it.
+static BOOL WINAPI no_set_cursor_pos(int, int) { return TRUE; }
+static BOOL WINAPI no_clip_cursor(const RECT*) { return TRUE; }
+static void install_test_cursor_guard() {
+    if (!GetEnvironmentVariableA("METRO_COOP_TEST", nullptr, 0)) return;
+    HMODULE u = GetModuleHandleA("user32.dll");
+    void* o = nullptr;
+    bool a = u && MH_CreateHook((LPVOID)GetProcAddress(u, "SetCursorPos"), (LPVOID)&no_set_cursor_pos, &o) == MH_OK;
+    bool b = u && MH_CreateHook((LPVOID)GetProcAddress(u, "ClipCursor"), (LPVOID)&no_clip_cursor, &o) == MH_OK;
+    if (a) MH_EnableHook((LPVOID)GetProcAddress(u, "SetCursorPos"));
+    if (b) MH_EnableHook((LPVOID)GetProcAddress(u, "ClipCursor"));
+    ClipCursor(nullptr);
+    LOG_INFO(std::string("engine: test mode cursor guard ") + (a && b ? "installed" : "FAILED"));
+}
+// Test copies run windowed (2026-12-13). The game asks for exclusive fullscreen on activation while byte
+// RVA 0xFBDF55 (windowed flag) is 0 (restore check RVA 0x825F60); keep the flag at 1 in test mode.
+static DWORD WINAPI keep_windowed_flag(LPVOID) {
+    uint8_t* flag = (uint8_t*)GetModuleHandleA(nullptr) + 0xFBDF55;
+    for (int logged = 0;; Sleep(20)) {
+        if (*flag != 1) {
+            *flag = 1;
+            if (logged++ < 3) LOG_INFO("engine: test mode set the windowed flag");
+        }
+    }
+}
+// With the flag forced, the swap chain reset the menu requests ~10 s after start (RVA 0x82B860, called by the render
+// loop through [vtbl+248h]; rebuilds via CreateSwapChain at RVA 0x8283EB) raised exception 0x87A inside DXGI and
+// killed the game on every start. Skip that reset in the test copies (the menu keeps its swap chain).
+static void __fastcall reset_skip_hook(void*) {
+    static int n = 0;
+    if (n++ < 5) LOG_INFO("engine: test mode skipped a swap chain reset");
+}
+static void install_test_windowed() {
+    if (!GetEnvironmentVariableA("METRO_COOP_TEST", nullptr, 0)) return;
+    CreateThread(nullptr, 0, keep_windowed_flag, nullptr, 0, nullptr);
+    uint8_t* exe = (uint8_t*)GetModuleHandleA(nullptr);
+    void* a = exe + 0x82B860; void* oa = nullptr;
+    bool ok = *(uint32_t*)a == 0x28EC8348 && MH_CreateHook(a, (LPVOID)&reset_skip_hook, &oa) == MH_OK && MH_EnableHook(a) == MH_OK;
+    LOG_INFO(std::string("engine: test mode windowed guard ") + (ok ? "installed" : "FAILED (reset skip)"));
+}
 static BOOL WINAPI peek_hook(LPMSG m, HWND h, UINT a, UINT b, UINT r) {
     static DWORD main_tid = 0;
     if (g_keep_active && !g_wndproc_orig) {
@@ -975,6 +1083,7 @@ static BOOL WINAPI peek_hook(LPMSG m, HWND h, UINT a, UINT b, UINT r) {
             CallWindowProcA(g_wndproc_orig, g_game_hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
             CallWindowProcA(g_wndproc_orig, g_game_hwnd, WM_SETFOCUS, 0, 0);
             LOG_INFO("engine: keep_active window hook installed");
+            install_test_cursor_guard();
         }
     }
     if (g_players && g_players->size >= 2) {
@@ -1041,6 +1150,11 @@ static BOOL WINAPI peek_hook(LPMSG m, HWND h, UINT a, UINT b, UINT r) {
                         HWND host = right ? FindWindowA(nullptr, "Metro Redux [host]") : nullptr;
                         if (host && host != w && GetWindowRect(host, &h)) x = h.right - 14;  // 2 x 7 px invisible border
                         else if (right) x = mi.rcWork.right - (r.right - r.left);
+                        // 2026-12-13: the host window was already on the right, so "next to it" was off screen (x=2583
+                        // on a 2560 px monitor; owner: "the window disappeared"). Keep the window on the monitor.
+                        int wdt = r.right - r.left;
+                        if (x + wdt > mi.rcWork.right + 7) x = mi.rcWork.right + 7 - wdt;
+                        if (x < mi.rcWork.left - 7) x = mi.rcWork.left - 7;
                         SetWindowPos(w, nullptr, x, mi.rcWork.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                         return TRUE;
                     }, 0);
@@ -1131,6 +1245,22 @@ static BOOL WINAPI peek_hook(LPMSG m, HWND h, UINT a, UINT b, UINT r) {
                                  h && *h ? entity_name((uint8_t*)*h - 0xA0) : "", player, entity_name(player));
                         LOG_INFO(buf);
                     }
+                    continue;
+                }
+                if (c.rfind("@destroy ", 0) == 0) {
+                    // "@destroy <id hex>" (server): the engine's replicated destroy RVA 0x6BA440(_, &handle, _, 0), as
+                    // the timed removal RVA 0x74C570 calls it; it collects the entity and its children itself.
+                    unsigned id = 0xFFFF;
+                    sscanf_s(c.c_str() + 9, "%x", &id);
+                    uint8_t* exe = (uint8_t*)GetModuleHandleA(nullptr);
+                    uint8_t* e = entity_by_id(id);
+                    bool ok = e && exe[0x6BA440] == 0x48 && exe[0x6BA441] == 0x8B && exe[0x6BA442] == 0xC4 && local_slot() == 0;
+                    if (ok) {
+                        using destroy_t = void(__fastcall*)(void*, void**, void*, int);
+                        void* h = *(void**)(e + 0xA0);
+                        ((destroy_t)(exe + 0x6BA440))(nullptr, &h, nullptr, 0);
+                    }
+                    LOG_INFO(std::string("engine: destroy ") + c.substr(9) + (ok ? " sent" : " skipped (no entity / not host / bytes)"));
                     continue;
                 }
                 if (c.rfind("@spawn_player", 0) == 0 || c.rfind("@spawn ", 0) == 0) {
@@ -1617,7 +1747,7 @@ static BOOL WINAPI peek_hook(LPMSG m, HWND h, UINT a, UINT b, UINT r) {
                 }
                 if (c.rfind("@keyfire ", 0) == 0) { keyfire_local(c.substr(9)); continue; }
                 if (c.rfind("@remote_use ", 0) == 0) {
-                    remote_use(atoi(c.c_str() + 12));
+                    char* e = nullptr; int fl = (int)strtol(c.c_str() + 12, &e, 10); remote_use(fl, e ? (unsigned)strtoul(e, nullptr, 10) : 0);
                     continue;
                 }
                 if (c == "@finish_load") {
@@ -1700,12 +1830,39 @@ void engine_tick() {
     if (engine_client_in_session()) act_pending_run();
     if (!g_minimal) install_save_hook();  // once the save manager exists (both host and client write checkpoints)
     if (g_save_since && GetTickCount64() - g_save_since > 15000) save_restore_flag("timeout");
+    // Host: the joiner left -> remove its body right away, so it doesn't stand around (owner 2026-12-13).
+    // Closing player 2's window gives the ENet disconnect only after its ~40 s timeout: also treat 10 s without any
+    // packet from a client as leaving (g_client_rx_ms: last receive from a client peer, set in service_hook).
+    uint64_t rx = g_client_rx_ms;
+    bool silent = rx && GetTickCount64() - rx > 10000;
+    if (silent) g_client_rx_ms = 0;
+    if ((g_client_left.exchange(false) || silent) && g_players && local_slot() == 0) {
+        for (int s = 1; s < g_players->size && s < 8; ++s) {
+            uint16_t* pid = (uint16_t*)((uint8_t*)g_players->array + s * 0x70 + 0x64);
+            if (*pid == 0xFFFF) continue;
+            char cmd[32]; snprintf(cmd, sizeof(cmd), "@destroy %X", *pid);
+            LOG_INFO("engine: a client left: removing slot " + std::to_string(s) + " body: " + cmd);
+            engine_exec(cmd);
+            *pid = 0xFFFF;
+        }
+    }
     // shortcut: one pending spawn at a time; a second peer joining within the delay replaces the first one's
     int slot = g_spawn_slot;
     static int fix_slot = -1;
     static uint64_t fix_at = 0;
     if (slot >= 0 && GetTickCount64() >= g_spawn_at && g_spawn_slot.compare_exchange_strong(slot, -1)) {
+        // Rejoin (2026-12-13): the engine gives a rejoining client a new slot and the old slot keeps its body, so
+        // the host saw a crowd of players. One joiner: remove the bodies of the older client slots first.
+        for (int s = 1; g_players && s < slot && s < g_players->size; ++s) {
+            uint16_t* pid = (uint16_t*)((uint8_t*)g_players->array + s * 0x70 + 0x64);
+            if (*pid == 0xFFFF) continue;
+            char cmd[32]; snprintf(cmd, sizeof(cmd), "@destroy %X", *pid);
+            LOG_INFO("engine: slot " + std::to_string(s) + " left before slot " + std::to_string(slot) + " joined: " + cmd);
+            engine_exec(cmd);
+            *pid = 0xFFFF;
+        }
         engine_exec("@spawn_player " + std::to_string(slot) + (g_spawn_force.exchange(false) ? " force" : ""));
+        g_client_rx_ms = 0;  // the joiner may still be loading (silent): the leave timer starts with its next packet
         fix_slot = slot; fix_at = GetTickCount64() + 3000;  // the body exists once the host ran its own spawn event
     }
     if (fix_slot >= 0 && GetTickCount64() >= fix_at) { engine_exec("@fix_ammo s" + std::to_string(fix_slot)); fix_slot = -1; }
@@ -1720,7 +1877,7 @@ void engine_tick() {
     static uint64_t wpn_fix_at = 0;
     static int wpn_fix_left = 0;
     if (ctl && last_ctl && ctl != last_ctl && local > 0) {
-        engine_exec("@goto s0 1.2");
+        engine_exec("@goto s0 0.5");  // was 1.2: put the client behind walls (2026-12-13)
         engine_exec("@fix_ammo s" + std::to_string(local));
         wpn_fix_at = GetTickCount64() + 3000; wpn_fix_left = 2;
     }
@@ -1729,6 +1886,15 @@ void engine_tick() {
         wpn_fix_at = GetTickCount64() + 3000; --wpn_fix_left;
     }
     if (ctl) last_ctl = ctl;
+    // F6 (2026-12-13): put our player 0.8 m in front of the partner - for a body that spawned behind a wall
+    // (owner: the client appeared outside the map in l00_intro). Only while our game window has focus.
+    static bool f6_was = false;
+    bool f6 = (GetAsyncKeyState(VK_F6) & 0x8000) != 0 && g_game_hwnd && GetForegroundWindow() == g_game_hwnd;
+    if (f6 && !f6_was && ctl && g_players && g_players->size >= 2) {
+        engine_exec(local > 0 ? "@goto s0 0.8" : "@goto s1 0.8");
+        LOG_INFO("engine: F6 - moved to the partner");
+    }
+    f6_was = f6;
     // Host: no reload on death while a partner is in the game (an in-process reload crashes in MP, RVA 0x3175A).
     // When the host's health (entity+0x308) drops under 0.3, refill it and put the host 1.2 m in front of slot 1's
     // body. A one-shot kill from above 0.3 still goes to the restart in dllmain (engine_host_dead).
@@ -2162,7 +2328,7 @@ static void msg_handle(void* peer, const uint8_t* p, size_t len) {
     } else if (type == MSG_USE && n >= 1) {  // host: the partner pressed/released E; replay it as our own press
         static int use_logged = 0;
         if (use_logged++ < 40) LOG_INFO("coopmsg use from partner flags=" + std::to_string(body[0]));
-        engine_exec("@remote_use " + std::to_string(body[0]));
+        engine_exec("@remote_use " + std::to_string(body[0]) + " " + std::to_string(n >= 3 ? body[1] | (body[2] << 8) : 0));
     } else if (logged++ < 20) {
         LOG_INFO("coopmsg unknown type=" + std::to_string(type) + " len=" + std::to_string(len));
     }
@@ -2194,6 +2360,12 @@ bool engine_msg_send(uint8_t type, const void* data, size_t len) {
     return true;
 }
 
+// Host: some client slot is linked to a body (slot entry +0x64 = entity id; no entity lookup on the net thread).
+static bool client_has_body() {
+    for (int s = 1; g_players && s < g_players->size && s < 8; ++s)
+        if (*(uint16_t*)((uint8_t*)g_players->array + s * 0x70 + 0x64) != 0xFFFF) return true;
+    return false;
+}
 static int __fastcall service_hook(void* host, uint8_t* ev, uint32_t timeout) {
     ++g_service_calls;
     // The engine stops sending to a peer it has no player slot for (host after re-hosting a level: "players 2 -> 1"),
@@ -2206,8 +2378,11 @@ static int __fastcall service_hook(void* host, uint8_t* ev, uint32_t timeout) {
         void* peer = *(void**)(ev + 8);
         if (type == 2) {
             if (local_slot() >= 1) g_host_gone = true;
+            else g_client_left = true;  // host: the joiner left; engine_tick removes its body (owner 2026-12-13)
             for (void*& p : g_msg_peers) if (p == peer) p = nullptr;
         }
+        // (only while it has a body: the joiner is silent for a while when it loads the host's save)
+        if (type == 3 && local_slot() == 0 && client_has_body()) g_client_rx_ms = GetTickCount64();
         uint8_t* pkt = *(uint8_t**)(ev + 24);
         size_t len = (type == 3 && pkt) ? *(size_t*)(pkt + 24) : 0;
         uint8_t* data = len ? *(uint8_t**)(pkt + 16) : nullptr;
@@ -2270,17 +2445,17 @@ static unsigned g_aim_id = 0xFFFF;
 static float g_aim_sign = 1, g_aim_ref = 0, g_aim_err = 0;
 static int g_aim_frames = 0;
 static void aim_step() {
-    uint8_t* lvl = *(uint8_t**)((uint8_t*)GetModuleHandleA(nullptr) + 0xFBD820);  // shortcut: fixed RVA
-    uint8_t* e = lvl ? *(uint8_t**)(lvl + 0x38) : nullptr;
+    uint8_t* e = controlled();  // the body this game controls (level+0x38 is the host body on a client)
     uint8_t* t = entity_by_id(g_aim_id);
     if (!e || !t) { g_pad.rx = 0; return; }
     float fx = *(float*)(e + 0xE0), fz = *(float*)(e + 0xE8);
     float dx = *(float*)(t + 0xF0) - *(float*)(e + 0xF0), dz = *(float*)(t + 0xF8) - *(float*)(e + 0xF8);
     float err = atan2f(fx * dz - fz * dx, fx * dx + fz * dz);
     g_aim_err = err;
+    if (g_aim_frames % 20 == 0) { char b[128]; snprintf(b, sizeof(b), "engine: aim f=(%.2f,%.2f) d=(%.2f,%.2f) err=%.2f rx=%d", fx, fz, dx, dz, err, g_pad.rx); LOG_INFO(b); }
     if (++g_aim_frames % 30 == 0) {
         if (g_aim_frames == 30 || fabsf(err) <= g_aim_ref) g_aim_ref = fabsf(err);
-        else if (fabsf(err) > g_aim_ref + 0.05f && g_aim_sign > 0) { g_aim_sign = -1; g_aim_ref = fabsf(err); }
+        else if (fabsf(err) > g_aim_ref + 0.05f && g_aim_sign < 0) { g_aim_sign = 1; g_aim_ref = fabsf(err); }
     }
     float rx = fabsf(err) < 0.03f ? 0 : g_aim_sign * (err > 0 ? 1 : -1) * (std::min)(32000.f, 9000 + fabsf(err) * 20000);
     g_pad.rx = (int16_t)rx;
@@ -2307,7 +2482,7 @@ static DWORD WINAPI xgs_hook(DWORD user, void* state) {
 static void aim_command(unsigned id, unsigned ms) {
     pad_command("0 0 0 " + std::to_string(ms));  // hooks XInput if needed; idle pad for <ms>
     std::lock_guard<std::mutex> lock(g_pad_mutex);
-    g_aim_id = id; g_aim_sign = 1; g_aim_frames = 0;
+    g_aim_id = id; g_aim_sign = -1; g_aim_frames = 0;  // measured 2026-12-10: rx>0 raises the error angle
 }
 static void pad_command(const std::string& args) {  // "<buttons hex> <lx> <ly> <ms> [rx ry lt rt]" (sticks -32768..32767)
     if (!g_xgs_orig) {
@@ -2582,6 +2757,13 @@ static void act_run_local(const std::string& args) {
     std::string name = args.substr(used);
     // 2026-12-08: the client crashed twice right after a forwarded "subj show" (host opened a box/locker); skip it.
     if (name.find("subj show") != std::string::npos) { LOG_INFO("act forwarded " + name + "#" + std::to_string(ord) + " skipped"); return; }
+    // 2026-12-13: actions/player/* (lock camera, movement...) run on OUR player here, so when the host worked a
+    // wheel/gate the client was snapped onto it too (owner: "whoever didn't open it gets teleported"). Skip them.
+    if (name.rfind("actions/player/", 0) == 0) {
+        static int skipped = 0;
+        if (skipped++ < 50) LOG_INFO("act forwarded " + name + "#" + std::to_string(ord) + " skipped (player action)");
+        return;
+    }
     uint8_t* obj = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_act_mtx);
