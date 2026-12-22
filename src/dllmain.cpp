@@ -133,6 +133,9 @@ public:
         cmds_.insert(pos_, c + ";");
     }
 
+    // nothing queued or running (no @wait / @wait_log in progress)
+    bool idle() const { return pos_ >= cmds_.size() && !wait_deadline_ && GetTickCount64() >= next_ms_; }
+
     // runs after whatever is still queued (hotkeys)
     void push(const std::string& c) {
         if (pos_ > cmds_.size()) pos_ = cmds_.size();
@@ -171,7 +174,14 @@ static DWORD WINAPI main_thread(LPVOID) {
         LOG_ERROR("engine_init failed - wrong metro.exe build? (expects SHA-256 097df1a2...)");
         return 0;
     }
-    if (cfg.engine_bind_port) engine_set_bind_port(cfg.engine_bind_port);
+    // 2026-12-14: a different port on each start. With a fixed port a joiner that came back within ~45 s (before the
+    // host's ENet timed out the closed game's peer) reached the host from the same address as the dead peer and crashed
+    // while loading (RVA 0x108BE89, 4 times); rejoins after ~55 s worked.
+    if (cfg.engine_bind_port) {
+        uint16_t port = cfg.engine_bind_port;
+        if (port != 1000) port = (uint16_t)(port + GetCurrentProcessId() % 400);
+        engine_set_bind_port(port);
+    }
     if (cfg.keep_active) engine_keep_active();
     engine_set_auto_spawn(cfg.auto_spawn_s);
 
@@ -202,8 +212,11 @@ static DWORD WINAPI main_thread(LPVOID) {
         front = pid == GetCurrentProcessId();
         static uint64_t join_at = 0;  // when join mode connected (0 = not yet)
         bool k9 = front && (GetAsyncKeyState(VK_F9) & 0x8000), k11 = front && (GetAsyncKeyState(VK_F11) & 0x8000);
-        if (k9 && !f9) { LOG_INFO("hotkey F9: host"); exec.push("@host"); }
-        if (k11 && !f11) { LOG_INFO("hotkey F11: join " + cfg.join_address); exec.push("@join " + cfg.join_address); }
+        // 2026-12-22: only before a session and only for this copy's role. Pressing F9/F11 on player 2 mid-game ran
+        // @host + @join there (16:42:35, a burst of presses) and the in-process reconnect crashed at RVA 0x108BE89.
+        bool idle_net = !engine_hosting() && !engine_client_connected() && !engine_client_in_session();
+        if (k9 && !f9 && idle_net && cfg.mode != "join") { LOG_INFO("hotkey F9: host"); exec.push("@host"); }
+        if (k11 && !f11 && idle_net && cfg.mode != "host") { LOG_INFO("hotkey F11: join " + cfg.join_address); exec.push("@join " + cfg.join_address); }
         f9 = k9; f11 = k11;
         // the menu is the 1st level start, but only once someone presses a key at the title screen; joining from the
         // title screen works too (smoke test), so "join" also fires after ~25 s
@@ -296,7 +309,11 @@ static DWORD WINAPI main_thread(LPVOID) {
         } else follow_since = 0;
         if (engine_level_following()) lost_since = 0;  // waiting for the host's next level, handled above
         else if (engine_client_in_session()) in_session = true, lost_since = 0, retries = 0;
-        else if (via_loader && !in_session && join_at && !engine_client_connected() && now - join_at > 20000) {
+        // exec.idle(): the first @join may still be queued behind a long wait; a retry pushed then stayed in the queue
+        // and ran its "disconnect" a minute into the session, and the in-process reconnect crashed at RVA 0x108BE89
+        // (2026-12-18 15:10).
+        else if (via_loader && !in_session && join_at && !engine_client_connected() && now - join_at > 20000 &&
+                 exec.idle()) {
             // loader: the host was not up yet (joined too early). Try again in this process every 20 s (an F11 like
             // this worked on 2026-12-08); cap 10 tries, then the restart below takes over.
             static int rejoins = 0;

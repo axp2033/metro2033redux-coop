@@ -44,12 +44,71 @@ static LONG CALLBACK av_veh(EXCEPTION_POINTERS* e);
 //  0x79CA22: physics object without a body (rdi=0), the game skips the null check -> loop continue at 0x79CD69
 //  0x525F60..0x526181: hand animation (Tab) on a cloned player, bone index outside the table -> unwind the whole
 //                      function to its caller with rax=0
-static volatile LONG g_fix_counts[3] = {};
+//  0x6A8BB4: int3 in the net entity spawn (RVA 0x6A8A10, reached from net event type 4 -> RVA 0x6ADD60): the factory
+//            returned no entity for the host's id. Seen on a client while both sides' level scripts cloned
+//            monsters (actions/engine/clone). We restore the flag the function set (byte obj+0x11A = r13b) and
+//            unwind 3 frames (0x6A8A10 <- 0x6A85C0 <- 0x6A7D70, each with one call site) to RVA 0x6A9E33 in
+//            0x6A9D50, which doesn't use the result: that entity tree is missing on the client instead of a crash.
+//            (One frame was not enough: 0x6A85C0 reads the empty out handle at RVA 0x6A882F, 2026-12-14.)
+static uintptr_t g_watch_addr = 0;
+static std::atomic<int> g_watch_hits{0};
+// Host health guard (2026-12-14): a host death reloads the level, which crashes in MP (RVA 0x3175A). The tick revive
+// below 0.5 missed fast kills (monsters took the host from >= 0.5 to 0 between two ticks), so the hardware watch on
+// the host's health refills it right after the write that took it under 0.35; engine_tick then moves the host.
+static bool g_hp_guard = false;
+static std::atomic<int> g_hp_saved{0};
+//  0x270B47..0x270B4A (or a call to a tiny address returning to 0x270B4D): RVA 0x270B10 calls vtbl+8(1) on each
+//            object in the host player's list (u64* at +0x1458, u16 count at +0x1462) and met a freed one (host
+//            crashes 15:33 and 21:51 on 2026-12-14, both ~1.3 s after a weapon select). We drop that entry from the
+//            list (rdi = player, ebx = index) and go on with the next one at 0x270B4D.
+static volatile LONG g_fix_counts[5] = {};
+static std::atomic<uint32_t> g_spawn_fail_id{0xFFFFFFFF};  // last id the net spawn could not create (logged by tick)
 static LONG CALLBACK crash_fix_veh(EXCEPTION_POINTERS* e) {
-    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
     static uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
     CONTEXT* c = e->ContextRecord;
     uintptr_t rip = c->Rip;
+    if (e->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && (rip == base + 0x6A8BB4 || rip == base + 0x6A8BB5)) {
+        DWORD64 img = 0;
+        if (PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(base + 0x6A8BB4, &img, nullptr)) {
+            if (c->Rdi) *(uint8_t*)(c->Rdi + 0x11A) = (uint8_t)c->R13;
+            g_spawn_fail_id = (uint32_t)(c->Rsi & 0xFFFF);
+            CONTEXT save = *c;
+            c->Rip = base + 0x6A8BB4;
+            bool ok = true;
+            for (int f = 0; f < 3 && ok; ++f) {
+                PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(c->Rip, &img, nullptr);
+                PVOID hd = nullptr; DWORD64 est = 0;
+                if (!fn) ok = false;
+                else RtlVirtualUnwind(UNW_FLAG_NHANDLER, img, c->Rip, fn, c, &hd, &est, nullptr);
+            }
+            if (ok && c->Rip == base + 0x6A9E33) {
+                c->Rax = 0;
+                InterlockedIncrement(&g_fix_counts[3]);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            *c = save;  // unexpected stack: let the game crash as before
+        }
+    }
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    {
+        bool at_call = rip == base + 0x270B47 || rip == base + 0x270B4A;
+        bool in_call = rip < 0x100000 && c->Rsp && *(uintptr_t*)c->Rsp == base + 0x270B4D;
+        if ((at_call || in_call) && c->Rdi) {
+            uint8_t* pl = (uint8_t*)c->Rdi;
+            uint8_t** arr = *(uint8_t***)(pl + 0x1458);
+            uint16_t n = *(uint16_t*)(pl + 0x1462);
+            uint32_t i = (uint32_t)c->Rbx;
+            if (arr && i < n) {
+                for (uint32_t k = i; k + 1 < n; ++k) arr[k] = arr[k + 1];
+                *(uint16_t*)(pl + 0x1462) = (uint16_t)(n - 1);
+                if (in_call) c->Rsp += 8;           // pop the return address of the bad call
+                c->Rbx = (uint32_t)(i - 1);           // the loop's inc ebx at 0x270B54 brings it back to i
+                c->Rip = base + 0x270B4D;
+                InterlockedIncrement(&g_fix_counts[4]);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
+    }
     if (rip == base + 0x411CE2 && c->Rax == 0) {
         InterlockedIncrement(&g_fix_counts[0]);
         c->Rip = base + 0x411D57;
@@ -328,7 +387,12 @@ static char __fastcall move_step_hook(uint8_t* p, uint32_t flags, uint32_t* out,
 // input flags before/after (max 400 lines), to compare the space key on the host and on the client.
 using key_fn = char(__fastcall*)(uint8_t*, int, int, int, int);
 static key_fn g_key_orig = nullptr;
+static uint8_t* controlled();
+static std::atomic<uint64_t> g_downed_at{0};  // downed since (GetTickCount64), 0 = up; see hit_hp_hook
 static char __fastcall key_hook(uint8_t* self, int action, int a3, int a4, int a5) {
+    // Downed (2026-12-18): our body takes no key input (no walking, jumping, shooting, using); engine_tick also clears
+    // the held input flags (player+0x134C) so nothing stays pressed.
+    if (g_downed_at && self - 0xE20 == controlled()) return 0;
     static int lines = 0;
     uint32_t before = *(uint32_t*)(self + 0x52C);
     char r = g_key_orig(self, action, a3, a4, a5);
@@ -522,6 +586,13 @@ static uint8_t* controlled();
 // the first 0x40 bytes; the exact field is not known yet), the damage is dropped. Logs the first 40 player hits.
 static uint8_t* entity_by_id(unsigned id);
 using hit_hp_fn = void(__fastcall*)(uint8_t*, uint8_t*, float*);
+// Downed (2026-12-18, owner: "when someone dies, watch the partner, then come back"): a hit that would take a
+// player body under kDownHp leaves it at kDownHp instead, so the game never runs its death (a host death reloads
+// the level and crashed in MP; a client death showed the load menu). Our own body then counts as downed
+// (g_downed_at = since when): no more damage, engine_tick keeps it behind the partner and stands it up after
+// kDownMs. shortcut: only hits through this function (monsters, bullets); falls kill another way, not covered yet.
+static constexpr float kDownHp = 0.05f;
+static constexpr uint64_t kDownMs = 15000;
 static hit_hp_fn g_hit_hp_orig = nullptr;
 static bool g_pvp = false;  // false = players can't hurt each other
 static int ptr_ref_offset(uint8_t* obj, uint8_t* target) {
@@ -573,6 +644,21 @@ static void __fastcall hit_hp_hook(uint8_t* owner, uint8_t* hit, float* hp) {
                 LOG_INFO(b);
             }
             if (from >= 0 && !g_pvp) return;
+            uint8_t* me = controlled();
+            bool mine = me && (float*)(me + 0x308) == hp;
+            if (mine && g_downed_at) {  // downed: no more damage
+                static int ign = 0;
+                if (ign++ < 20) {
+                    char b[96]; snprintf(b, sizeof(b), "downed: ignored a hit dmg=%.3f (hp %.3f)", *(float*)(hit + 0x14), *hp);
+                    LOG_INFO(b);
+                }
+                return;
+            }
+            if (*hp - *(float*)(hit + 0x14) < kDownHp) {
+                *hp = kDownHp;  // also for the partner's body here: only its own game decides that it is down
+                if (mine) g_downed_at = GetTickCount64();
+                return;
+            }
         }
     }
     g_hit_hp_orig(owner, hit, hp);
@@ -729,6 +815,86 @@ static uint8_t* partner_body() {
         if (uint8_t* e = entity_by_id(id)) return e;
     }
     return nullptr;
+}
+
+// Put entity e <dist> m in front of entity t (negative: behind), facing the same way as t (as @goto).
+// Guess: matrix rows at +0xC0 right, +0xD0 up, +0xE0 forward, +0xF0 position; set_transform = vtbl+0x190(&m, 0).
+static void place_near(uint8_t* e, uint8_t* t, float dist) {
+    alignas(16) float m[16], tm[16];
+    memcpy(tm, t + 0xC0, sizeof(tm));
+    for (int i = 0; i < 12; ++i) m[i] = (i % 4 == 3) ? 0 : tm[i];
+    float fl = sqrtf(tm[8] * tm[8] + tm[10] * tm[10]);  // horizontal forward only, same height as the target
+    if (fl < 1e-3f) fl = 1;
+    m[12] = tm[12] + tm[8] / fl * dist; m[13] = tm[13]; m[14] = tm[14] + tm[10] / fl * dist;
+    m[15] = 1;
+    using set_xform_t = void(__fastcall*)(void*, float*, int);
+    (*(set_xform_t**)e)[0x190 / 8](e, m, 0);
+}
+
+// Camera search (2026-12-22, for spectating through the partner's eyes): scan all committed read-write memory for a
+// float triple equal to our eye position (body+0x1238) with our view direction (body+0x1244, a unit vector) within
+// 0x80 bytes, outside our body object. Runs on its own thread (the game keeps running; stand still). Hits go to the log.
+struct CamScan { float eye[3], dir[3]; uint8_t* body; };
+static uintptr_t g_cam_hits[64]; static int g_cam_dirofs[64]; static int g_cam_n = 0, g_cam_pos_only = 0;
+static uintptr_t g_cam_both[16]; static std::atomic<int> g_cam_both_n{0};  // in two scans in a row (F3 tries them)
+static void cam_write_up(uintptr_t a, const float* eye) {
+    __try { ((float*)a)[0] = eye[0]; ((float*)a)[1] = eye[1] + 3.0f; ((float*)a)[2] = eye[2]; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+static void cam_scan_region(uint8_t* base, size_t size, const CamScan& c) {
+    __try {
+        float* f = (float*)base; size_t n = size / 4;
+        for (size_t i = 0; i + 3 <= n && g_cam_n < 64; ++i) {
+            // positive tests: NaN fails them (a "> tolerance -> skip" test let NaN runs through, 12-22 17:11)
+            if (!(fabsf(f[i] - c.eye[0]) <= 0.03f && fabsf(f[i + 1] - c.eye[1]) <= 0.03f && fabsf(f[i + 2] - c.eye[2]) <= 0.03f)) continue;
+            uint8_t* at = (uint8_t*)(f + i);
+            if (at >= c.body && at < c.body + 0x2000) continue;
+            int dofs = 0x7FFF;
+            for (int k = -0x80 / 4; k <= 0x80 / 4; ++k) {
+                if ((ptrdiff_t)i + k < 0 || i + k + 3 > n) continue;
+                float* d = f + i + k;
+                if (fabsf(d[0] - c.dir[0]) <= 0.06f && fabsf(d[1] - c.dir[1]) <= 0.06f && fabsf(d[2] - c.dir[2]) <= 0.06f) { dofs = k * 4; break; }
+            }
+            if (dofs == 0x7FFF) { ++g_cam_pos_only; continue; }  // position copies without a view direction: not a camera
+            g_cam_hits[g_cam_n] = (uintptr_t)at; g_cam_dirofs[g_cam_n] = dofs; ++g_cam_n;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+static DWORD WINAPI cam_scan_thread(LPVOID p) {
+    CamScan c = *(CamScan*)p; delete (CamScan*)p;
+    g_cam_n = 0; g_cam_pos_only = 0;
+    MEMORY_BASIC_INFORMATION mi;
+    for (uint8_t* a = (uint8_t*)0x10000; VirtualQuery(a, &mi, sizeof(mi)) == sizeof(mi); a = (uint8_t*)mi.BaseAddress + mi.RegionSize) {
+        if (mi.State == MEM_COMMIT && (mi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY)) && !(mi.Protect & PAGE_GUARD))
+            cam_scan_region((uint8_t*)mi.BaseAddress, mi.RegionSize, c);
+        if ((uintptr_t)a >= 0x7FFFFFFF0000ull) break;
+    }
+    uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
+    char b[200];
+    // compare with the previous scan (taken looking another way): a real camera holds both views at one address
+    static uintptr_t prev[64]; static int prev_n = 0;
+    int both = 0;
+    for (int i = 0; i < g_cam_n; ++i)
+        for (int j = 0; j < prev_n; ++j)
+            if (prev[j] == g_cam_hits[i]) {
+                snprintf(b, sizeof(b), "engine: camera search: BOTH SCANS #%d %p dir at %+d", both, (void*)g_cam_hits[i], g_cam_dirofs[i]);
+                LOG_INFO(b);
+                if (both < 16) g_cam_both[both++] = g_cam_hits[i];
+            }
+    prev_n = g_cam_n; memcpy(prev, g_cam_hits, sizeof(uintptr_t) * g_cam_n);
+    if (both) g_cam_both_n = both;
+    snprintf(b, sizeof(b), "engine: camera search: eye (%.2f %.2f %.2f) dir (%.2f %.2f %.2f): %d hits", c.eye[0], c.eye[1],
+             c.eye[2], c.dir[0], c.dir[1], c.dir[2], g_cam_n);
+    LOG_INFO(b);
+    snprintf(b, sizeof(b), "engine: camera search: %d position copies without a direction skipped", g_cam_pos_only);
+    LOG_INFO(b);
+    for (int i = 0; i < g_cam_n; ++i) {
+        uintptr_t h = g_cam_hits[i];
+        bool in_exe = h >= base && h < base + 0x1100000;
+        snprintf(b, sizeof(b), "engine: camera search hit %p%s dir at %+d%s", (void*)h, in_exe ? " (in metro.exe)" : "",
+                 g_cam_dirofs[i], g_cam_dirofs[i] == 0x7FFF ? " (none)" : "");
+        LOG_INFO(b);
+    }
+    return 0;
 }
 
 static void __fastcall slog_hook(const char* s) {
@@ -1830,6 +1996,13 @@ void engine_tick() {
     if (engine_client_in_session()) act_pending_run();
     if (!g_minimal) install_save_hook();  // once the save manager exists (both host and client write checkpoints)
     if (g_save_since && GetTickCount64() - g_save_since > 15000) save_restore_flag("timeout");
+    if (uint32_t sid = g_spawn_fail_id.exchange(0xFFFFFFFF); sid != 0xFFFFFFFF) {
+        uint8_t* have = entity_by_id(sid);
+        char b[160];
+        snprintf(b, sizeof(b), "engine: net spawn of id %X failed (skipped, crash avoided #%ld); that id is %s '%s'",
+                 sid, g_fix_counts[3], have ? "already used by" : "free,", have ? entity_name(have) : "");
+        LOG_INFO(b);
+    }
     // Host: the joiner left -> remove its body right away, so it doesn't stand around (owner 2026-12-13).
     // Closing player 2's window gives the ENet disconnect only after its ~40 s timeout: also treat 10 s without any
     // packet from a client as leaving (g_client_rx_ms: last receive from a client peer, set in service_hook).
@@ -1895,6 +2068,96 @@ void engine_tick() {
         LOG_INFO("engine: F6 - moved to the partner");
     }
     f6_was = f6;
+    // F7 (2026-12-22, owner: "I can't switch between them"): bring the other game copy's window to the front. The game
+    // keeps the mouse, so switching by hand is awkward. The other copy = a visible top-level window of another
+    // metro.exe process.
+    static bool f7_was = false;
+    // edge on the raw key state (not only while in front): the other copy, brought to the front while F7 is still
+    // held, must not see a new press and switch straight back (2026-12-22: windows flipped ~20 times per press)
+    bool f7 = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
+    if (f7 && !f7_was && g_game_hwnd && GetForegroundWindow() == g_game_hwnd) {
+        struct Find { HWND me, other; } fd{g_game_hwnd, nullptr};
+        EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+            auto* f = (Find*)lp;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(h, &pid);
+            if (h == f->me || pid == GetCurrentProcessId() || !IsWindowVisible(h) || GetWindow(h, GW_OWNER)) return TRUE;
+            HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (!ph) return TRUE;
+            char path[MAX_PATH] = {}; DWORD n = MAX_PATH;
+            bool metro = QueryFullProcessImageNameA(ph, 0, path, &n) && _stricmp(path + n - 9 > path ? path + n - 9 : path, "metro.exe") == 0;
+            CloseHandle(ph);
+            if (metro && GetWindowTextLengthA(h) > 0) { f->other = h; return FALSE; }
+            return TRUE;
+        }, (LPARAM)&fd);
+        if (fd.other) {
+            ClipCursor(nullptr);
+            if (IsIconic(fd.other)) ShowWindow(fd.other, SW_RESTORE);
+            SetForegroundWindow(fd.other);
+            LOG_INFO("engine: F7 - switched to the other game window");
+        } else LOG_INFO("engine: F7 - no other game window found");
+    }
+    f7_was = f7;
+    // F4 (2026-12-22, owner asked for a key to die): go down at once, as after a deadly hit - for testing the downed
+    // state and spectating without monsters.
+    static bool f4_was = false;
+    bool f4 = (GetAsyncKeyState(VK_F4) & 0x8000) != 0;
+    if (f4 && !f4_was && ctl && !g_downed_at && g_game_hwnd && GetForegroundWindow() == g_game_hwnd &&
+        !(GetAsyncKeyState(VK_MENU) & 0x8000)) {  // not on Alt+F4
+        *(float*)(ctl + 0x308) = kDownHp;
+        g_downed_at = GetTickCount64();
+        LOG_INFO("engine: F4 - going down (test key)");
+    }
+    f4_was = f4;
+    // F8 camera probe (2026-12-22, for spectating): 1st press snapshots our body's floats, 2nd press logs the floats
+    // that changed (owner turns the mouse in between, standing still) = candidates for the view yaw / pitch.
+    static bool f8_was = false;
+    static std::vector<float> cam_snap;
+    static uint8_t* cam_body = nullptr;
+    bool f8 = (GetAsyncKeyState(VK_F8) & 0x8000) != 0 && g_game_hwnd && GetForegroundWindow() == g_game_hwnd;
+    if (f8 && !f8_was && ctl && GetAsyncKeyState(VK_SHIFT) >= 0) {  // F8: camera search (Shift+F8: the old probe)
+        auto* c = new CamScan{{*(float*)(ctl + 0x1238), *(float*)(ctl + 0x123C), *(float*)(ctl + 0x1240)},
+                              {*(float*)(ctl + 0x1244), *(float*)(ctl + 0x1248), *(float*)(ctl + 0x124C)}, ctl};
+        LOG_INFO("engine: F8 camera search started (stand still)");
+        CloseHandle(CreateThread(nullptr, 0, cam_scan_thread, c, 0, nullptr));
+    } else if (f8 && !f8_was && ctl) {
+        const int n = 0x2000 / 4;
+        if (cam_body != ctl || cam_snap.empty()) {
+            cam_snap.assign((float*)ctl, (float*)ctl + n);
+            cam_body = ctl;
+            LOG_INFO("engine: F8 camera probe: snapshot taken; turn the mouse, then press F8 again");
+        } else {
+            std::string out = "engine: F8 camera probe: changed:";
+            int shown = 0;
+            for (int i = 0; i < n && shown < 60; ++i) {
+                float a0 = cam_snap[i], a1 = ((float*)ctl)[i];
+                if (a0 == a1 || !(a0 == a0) || !(a1 == a1) || fabsf(a0) > 1000 || fabsf(a1) > 1000) continue;
+                if (fabsf(a1 - a0) < 0.05f) continue;
+                char x[48]; snprintf(x, sizeof(x), " +%X:%.3f>%.3f", i * 4, a0, a1); out += x; ++shown;
+            }
+            LOG_INFO(out);
+            cam_snap.clear();
+        }
+    }
+    f8_was = f8;
+    // F3 camera test (2026-12-22): each press takes the next candidate found by two F8 scans and, for 5 s, writes our
+    // eye position 3 m higher into it every tick. The one that lifts the view is the render camera.
+    static bool f3_was = false;
+    static int cam_try = -1;
+    static uint64_t cam_try_until = 0;
+    // also '[' (Russian layout: the key left of ']'): the owner's F3 never reached us (12-22 17:21)
+    bool f3 = (GetAsyncKeyState(VK_F3) & 0x8000) != 0 || (GetAsyncKeyState(VK_OEM_4) & 0x8000) != 0;
+    if (f3 && !f3_was && g_game_hwnd && GetForegroundWindow() == g_game_hwnd && g_cam_both_n == 0)
+        LOG_INFO("engine: camera test key: no candidates yet (press F8 twice first)");
+    if (f3 && !f3_was && g_cam_both_n > 0 && g_game_hwnd && GetForegroundWindow() == g_game_hwnd) {
+        cam_try = (cam_try + 1) % g_cam_both_n;
+        cam_try_until = GetTickCount64() + 5000;
+        char b[96]; snprintf(b, sizeof(b), "engine: F3 camera test #%d %p (5 s)", cam_try, (void*)g_cam_both[cam_try]);
+        LOG_INFO(b);
+    }
+    f3_was = f3;
+    if (cam_try >= 0 && ctl && GetTickCount64() < cam_try_until)
+        cam_write_up(g_cam_both[cam_try], (float*)(ctl + 0x1238));
     // Host: no reload on death while a partner is in the game (an in-process reload crashes in MP, RVA 0x3175A).
     // When the host's health (entity+0x308) drops under 0.3, refill it and put the host 1.2 m in front of slot 1's
     // body. A one-shot kill from above 0.3 still goes to the restart in dllmain (engine_host_dead).
@@ -1902,14 +2165,33 @@ void engine_tick() {
     // can take more than 0.3); the move to the partner only when slot 1 has a body.
     // Diagnostics (PvP off, 2026-12-08): once a partner body exists, hardware-watch the host's health to find the
     // damage code (watch_veh logs rip + stack, skips regeneration).
+    // 2026-12-14: on again as the host health guard (g_hp_guard, see watch_veh); re-armed when the host's body changes.
     static uint8_t* hp_watched = nullptr;
-    if (false && ctl && ctl != hp_watched && local == 0 && engine_hosting() && g_players && g_players->size >= 2 &&
-        *(uint16_t*)((uint8_t*)g_players->array + 0x70 + 0x64) != 0xFFFF && !hp_watched) {
+    // 2026-12-18: also on the client (its own body's health is local: it shows its own death menu)
+    // 2026-12-18: off - the downed state (hit_hp_hook) replaces it; the guard's 1.0 would undo the downed health
+    if (false && ctl && ctl != hp_watched && ((local == 0 && engine_hosting()) || (local > 0 && engine_client_in_session()))) {
         hp_watched = ctl;
+        g_watch_hits = 0;
+        g_hp_guard = true;
         engine_watch_write((uintptr_t)(ctl + 0x308));
     }
+    // experiment: log our health once a second while it is low
+    static uint64_t hp_log_at = 0;
+    if (ctl && GetTickCount64() - hp_log_at > 1000 && *(float*)(ctl + 0x308) < 0.5f) {
+        hp_log_at = GetTickCount64();
+        char hb[80]; snprintf(hb, sizeof(hb), "engine: low health %.3f", *(float*)(ctl + 0x308));
+        LOG_INFO(hb);
+    }
+    if (int saved = g_hp_saved.exchange(0)) {
+        uint8_t* pb = g_players && g_players->size >= 2 ? partner_body() : nullptr;
+        bool partner = pb != nullptr;
+        if (pb) { char g[32]; snprintf(g, sizeof(g), "@goto %X 1.2", *(uint16_t*)(pb + 0x108)); engine_exec(g); }
+        LOG_INFO(std::string("engine: health guard: saved ") + (local > 0 ? "the client" : "the host") + " from death (" + std::to_string(saved) + " writes)" +
+                 (partner ? ", moved to the partner" : ""));
+    }
     static uint64_t revive_at = 0;
-    if (ctl && local == 0&& g_mp_flag && *g_mp_flag && engine_hosting() && GetTickCount64() - revive_at > 1000) {
+    // 2026-12-18: off while the downed state is tested (it refilled health under 0.5, which would end it at once)
+    if (false && ctl && local == 0&& g_mp_flag && *g_mp_flag && engine_hosting() && GetTickCount64() - revive_at > 1000) {
         float hp = *(float*)(ctl + 0x308);
         bool partner = g_players && g_players->size >= 2 &&
                        *(uint16_t*)((uint8_t*)g_players->array + 0x70 + 0x64) != 0xFFFF;
@@ -1921,6 +2203,48 @@ void engine_tick() {
             char b[96];
             snprintf(b, sizeof(b), "engine: host revived next to the partner (hp was %.2f)", hp);
             LOG_INFO(b);
+        }
+    }
+    // Downed (see hit_hp_hook): cheap spectating - keep our body 1.5 m behind the partner, so our view looks over
+    // its shoulder; after kDownMs stand up 1.2 m in front of it with full health.
+    // shortcut: we can still shoot while down; upgrade: block input and switch the camera instead of moving the body.
+    static uint8_t* downed_body = nullptr;
+    if (uint64_t at = g_downed_at) {
+        if (downed_body != ctl) {
+            if (downed_body) { g_downed_at = 0; downed_body = nullptr; }  // a new body: not down any more
+            else { downed_body = ctl; LOG_INFO("engine: downed: a deadly hit left us at 5% health; watching the partner"); }
+        }
+        uint8_t* pb = g_players && g_players->size >= 2 ? partner_body() : nullptr;
+        if (g_downed_at && ctl) {
+            if (GetTickCount64() - at >= kDownMs) {
+                g_downed_at = 0; downed_body = nullptr;
+                *(float*)(ctl + 0x308) = 1.0f;
+                *(uint32_t*)(ctl + 0x134C) = 0;  // no key held from before the downed state
+                if (pb) place_near(ctl, pb, 1.2f);
+                LOG_INFO(std::string("engine: downed: back up") + (pb ? " next to the partner" : ""));
+            } else {
+                *(uint32_t*)(ctl + 0x134C) = 0;  // held input flags (walk keys etc.) off while down
+            }
+            if (g_downed_at && pb) {
+                // Spectating (2026-12-22): turn our view to the partner every frame. View yaw in radians at body+0x654
+                // (copies at +0x660, +0x66C), found with the F8 probe: forward = (sin yaw, cos yaw) in x/z, which
+                // matched the body matrix on both copies. Pitch stays with the mouse.
+                float vx = *(float*)(pb + 0xF0) - *(float*)(ctl + 0xF0), vz = *(float*)(pb + 0xF8) - *(float*)(ctl + 0xF8);
+                if (vx * vx + vz * vz > 0.01f) {
+                    float yaw = atan2f(vx, vz);
+                    *(float*)(ctl + 0x654) = yaw; *(float*)(ctl + 0x660) = yaw; *(float*)(ctl + 0x66C) = yaw;
+                }
+            }
+            if (g_downed_at && pb) {
+                // not every frame: moving the body each frame crashed the host 7 s into the first downed test
+                // (15:52:35, AV RVA 0x575FD5 in a physics callback). Re-place only when we are more than 2.5 m off.
+                static uint64_t moved_at = 0;
+                float dx = *(float*)(ctl + 0xF0) - *(float*)(pb + 0xF0), dz = *(float*)(ctl + 0xF8) - *(float*)(pb + 0xF8);
+                if (GetTickCount64() - moved_at > 500 && dx * dx + dz * dz > 2.5f * 2.5f) {
+                    moved_at = GetTickCount64();
+                    place_near(ctl, pb, -2.0f);  // 2 m behind: the partner fills the view without blocking it
+                }
+            }
         }
     }
     // Host: respawn a joiner whose body died (health float entity+0x308 <= 0), 5 s after death.
@@ -2504,8 +2828,6 @@ static void pad_command(const std::string& args) {  // "<buttons hex> <lx> <ly> 
 }
 
 // Diagnostics: hardware write-watchpoint (DR0) on one address in every thread; logs the first writers' RVAs.
-static uintptr_t g_watch_addr = 0;
-static std::atomic<int> g_watch_hits{0};
 static LONG CALLBACK watch_veh(EXCEPTION_POINTERS* e) {
     if (e->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !(e->ContextRecord->Dr6 & 1))
         return EXCEPTION_CONTINUE_SEARCH;
@@ -2514,6 +2836,25 @@ static LONG CALLBACK watch_veh(EXCEPTION_POINTERS* e) {
     // health watch: skip the regeneration write (RVA 0x5286EB, trap reports the next instruction 0x5286F4)
     // and writes that keep the same value (RVA 0x21EAB4 rewrites 1.0 every frame)
     static uint32_t last_val = 0xFFFFFFFF;
+    if (g_hp_guard) {
+        float v = *(float*)g_watch_addr;
+        if (v < 0.35f) {
+            // which code dealt the deadly damage (falls don't go through hit_hp_hook): rip + metro.exe stack RVAs
+            static int deadly = 0;
+            if (deadly++ < 6) {
+                char db[400];
+                int len = sprintf_s(db, "guard: deadly write %.3f by rip RVA 0x%llX tid %lu stack:", v,
+                                    (unsigned long long)rva, GetCurrentThreadId());
+                uintptr_t* sp = (uintptr_t*)e->ContextRecord->Rsp;
+                for (int i = 0, found = 0; i < 300 && found < 12 && len < 380; ++i)
+                    if (sp[i] > base && sp[i] < base + 0x1100000) {
+                        len += snprintf(db + len, sizeof(db) - len, " %llX", (unsigned long long)(sp[i] - base)); ++found;
+                    }
+                LOG_INFO(db);
+            }
+            *(float*)g_watch_addr = 1.0f; ++g_hp_saved;
+        }
+    }
     uint32_t val = *(uint32_t*)g_watch_addr;
     bool same = val == last_val;
     last_val = val;
@@ -2560,7 +2901,8 @@ static LONG CALLBACK av_veh(EXCEPTION_POINTERS* e) {
 
 void engine_watch_write(uintptr_t addr) {
     g_watch_addr = addr;
-    AddVectoredExceptionHandler(1, watch_veh);
+    static bool veh = false;
+    if (!veh) { veh = true; AddVectoredExceptionHandler(1, watch_veh); }
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     THREADENTRY32 te{sizeof(te)};
     int n = 0;
@@ -2636,6 +2978,33 @@ static uint64_t act_slot_call(int slot, uint8_t* a, uint64_t x, uint64_t y, uint
         body.insert(body.end(), name.begin(), name.end());
         { std::lock_guard<std::mutex> lk(g_msg_mtx); if (g_act_log.size() < 512) g_act_log.push_back(msg_make(MSG_ACT, body.data(), body.size())); }
         engine_msg_send(MSG_ACT, body.data(), body.size());
+    }
+    // Client: no death menu (2026-12-14). Its "load" can't work for the joiner (no saves of its own, the world is the
+    // host's) and a load restarted the client. The host respawns a dead joiner's body after 5 s (@respawn).
+    // Diagnostics 2026-12-18: falls kill without a health write. For death-related actions log the metro.exe stack
+    // RVAs (not capped like the act log), to find the code that decides death.
+    // vt RVA 0xBD2168 (unnamed): fired right before the death menu, both by a fall death (host 12-18 15:21:08) and a
+    // client death while downed (12-22 16:15:22.671), so it belongs to the death sequence: log its stack too.
+    bool death_vt = (uintptr_t)*(void**)a - (uintptr_t)GetModuleHandleA(nullptr) == 0xBD2168;
+    if (death_vt || name.find("death") != std::string::npos || name.find("die") != std::string::npos ||
+        name.find("dead") != std::string::npos || name.find("kill") != std::string::npos ||
+        name.find("fall") != std::string::npos) {
+        static int dl = 0;
+        if (dl++ < 40) {
+            uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
+            uintptr_t* sp = (uintptr_t*)_AddressOfReturnAddress();
+            char b[400];
+            int len = snprintf(b, sizeof(b), "act death %s '%s'#%u stack:", slot == 0x170 ? "on" : "off", name.c_str(), ord);
+            for (int i = 0, found = 0; i < 400 && found < 14 && len < 380; ++i)
+                if (sp[i] > base && sp[i] < base + 0x1100000) {
+                    len += snprintf(b + len, sizeof(b) - len, " %llX", (unsigned long long)(sp[i] - base)); ++found;
+                }
+            LOG_INFO(b);
+        }
+    }
+    if (slot == 0x170 && local_slot() >= 1 && name == "actions/engine/show death menu") {
+        LOG_INFO("act: client skipped the death menu; waiting for the host's respawn");
+        return 0;
     }
     if (g_act_logged++ < 5000) {
         char b[200];
@@ -2899,7 +3268,8 @@ static std::string slots_str() {
 
 std::string engine_stats() {
     return "fixes=" + std::to_string(g_fix_counts[0]) + "/" + std::to_string(g_fix_counts[1]) + "/" +
-           std::to_string(g_fix_counts[2]) + " engine_mp=" + std::to_string(g_mp_flag ? *g_mp_flag : -1) +
+           std::to_string(g_fix_counts[2]) + "/" + std::to_string(g_fix_counts[3]) + "/" +
+           std::to_string(g_fix_counts[4]) + " engine_mp=" + std::to_string(g_mp_flag ? *g_mp_flag : -1) +
            " netframes=" + std::to_string(g_netframes.load()) +
            " players=" + std::to_string(g_players ? g_players->size : -1) +
            " service_calls=" + std::to_string(g_service_calls.load()) + " sends=" + std::to_string(g_sends.load()) +
