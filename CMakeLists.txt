@@ -20,3 +20,4 @@ add_executable(injector injector/injector.cpp)
 
 # Host/Join window for players; goes into <game dir>\metro_coop\ next to metro_coop.dll
 add_executable(MetroCoopLauncher WIN32 injector/launcher.cpp)
+target_link_libraries(MetroCoopLauncher PRIVATE user32 gdi32 shell32 iphlpapi ws2_32 advapi32)

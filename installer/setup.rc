@@ -1,0 +1,7 @@
+#include <windows.h>
+1 RT_MANIFEST "setup.manifest"
+101 RCDATA "dinput8.dll"
+102 RCDATA "metro_coop.dll"
+103 RCDATA "MetroCoopLauncher.exe"
+104 RCDATA "LICENSE.txt"
+105 RCDATA "how_to_play.txt"

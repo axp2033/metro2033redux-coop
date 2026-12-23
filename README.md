@@ -123,16 +123,22 @@ Output: `build\Release\metro_coop.dll`, `build\Release\MetroCoopLauncher.exe` an
 
 1. Make a folder `metro_coop` inside the game folder (the one with `metro.exe`). Copy `metro_coop.dll` and
    `MetroCoopLauncher.exe` into it. The game folder must be writable: the mod keeps `metro_coop.ini` and its logs
-   there.
-2. Host: run `MetroCoopLauncher.exe`, click **Host a game**, then load a save or start a new game. About 2 s after the
-   level has loaded, the window title changes to `Metro Redux [host]`. Allow `metro.exe` in Windows Firewall
-   (UDP port 1000) when Windows asks.
-3. Friend: run `MetroCoopLauncher.exe`, type the host's IP address, click **Join**. Press a key at the title screen.
+   there. Both players need the same **Mod build** number (bottom of the launcher).
+2. Host: run `MetroCoopLauncher.exe`, click **Host a game**, then load a save or pick a chapter. The status line says
+   when your friend can join. Allow `metro.exe` in Windows Firewall (UDP port 1000) when Windows asks. The launcher
+   lists this PC's addresses, VPN adapters included; **Copy** copies the chosen one.
+3. Friend: run `MetroCoopLauncher.exe`, type the host's address, click **Join**. Press a key at the title screen.
    The game joins once the menu is up (or 25 s after start), loads the host's level and gets its own body about
    15 s later. If joining fails, press **F11** in the menu to retry.
-4. Two copies on one PC (testing): tick **Second copy on this PC** for the joining copy, and join `127.0.0.1`.
+4. Two copies on one PC (testing): with a second mod folder `metro_coop2` and the `dinput8.dll` loader in place, the
+   button **Test: two copies on this PC** starts the host and, once it hosts, player 2.
 
-The launcher needs the unpacked `metro.exe` described under "Game identity". LAN and Internet play are **not tested
+With a `dinput8.dll` loader in the game folder the launcher just starts the game; without one it injects the DLL,
+which needs the unpacked `metro.exe`. The loader is not part of this repo.
+`metro_coop\test_user.cfg` marks a test copy: the launcher then sets `METRO_COOP_TEST=1`, and the loader keeps the
+game from writing to your own Steam Cloud saves.
+
+LAN and Internet play are **not tested
 yet**; only two copies on one PC are. Older builds kept their files in `%LOCALAPPDATA%\MetroCoop\`; that folder is
 no longer used and can be deleted.
 

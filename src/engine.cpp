@@ -33,6 +33,10 @@ static bool install_player_slot_fix();
 static void install_netframe_counter();
 static bool g_minimal = false;  // `metro_coop/minimal`: automation hooks only (see engine_init)
 static int holster_stray(uint8_t* e, int mode);
+typedef uint64_t(__fastcall* sel5_t)(uint8_t*, uint8_t*, uint64_t, uint64_t, uint64_t);
+static sel5_t g_sel_orig = nullptr;
+static uint8_t* g_last_sel_inv = nullptr;  // our last weapon switch (sel_hook), replayed after the downed state
+static uint8_t g_last_sel[0x40] = {};
 static void engine_watch_net_time();
 void engine_watch_write(uintptr_t addr);
 static void pad_command(const std::string& args);
@@ -831,70 +835,64 @@ static void place_near(uint8_t* e, uint8_t* t, float dist) {
     (*(set_xform_t**)e)[0x190 / 8](e, m, 0);
 }
 
-// Camera search (2026-12-22, for spectating through the partner's eyes): scan all committed read-write memory for a
-// float triple equal to our eye position (body+0x1238) with our view direction (body+0x1244, a unit vector) within
-// 0x80 bytes, outside our body object. Runs on its own thread (the game keeps running; stand still). Hits go to the log.
-struct CamScan { float eye[3], dir[3]; uint8_t* body; };
-static uintptr_t g_cam_hits[64]; static int g_cam_dirofs[64]; static int g_cam_n = 0, g_cam_pos_only = 0;
-static uintptr_t g_cam_both[16]; static std::atomic<int> g_cam_both_n{0};  // in two scans in a row (F3 tries them)
-static void cam_write_up(uintptr_t a, const float* eye) {
-    __try { ((float*)a)[0] = eye[0]; ((float*)a)[1] = eye[1] + 3.0f; ((float*)a)[2] = eye[2]; } __except (EXCEPTION_EXECUTE_HANDLER) {}
-}
-static void cam_scan_region(uint8_t* base, size_t size, const CamScan& c) {
+// Spectating through the partner's eyes (2026-12-22). The player update (RVA 0x1E2250) hands the view to the camera
+// manager once per frame: RVA 0x6C3200(cam, pos, dir, up, 2 more pointers), which normalises it and builds the view
+// matrix. Found by scanning memory for our eye position and holding each copy 3 m up: cam+0x38 lifted the picture.
+// While we are down we pass the partner's eye instead; our body stays where it fell.
+typedef void*(__fastcall* cam_set_t)(uint8_t*, const float*, const float*, const float*, void*, void*);
+static cam_set_t g_cam_set_orig = nullptr;
+static bool partner_eye(float* pos, float* dir, bool* from_eye) {
     __try {
-        float* f = (float*)base; size_t n = size / 4;
-        for (size_t i = 0; i + 3 <= n && g_cam_n < 64; ++i) {
-            // positive tests: NaN fails them (a "> tolerance -> skip" test let NaN runs through, 12-22 17:11)
-            if (!(fabsf(f[i] - c.eye[0]) <= 0.03f && fabsf(f[i + 1] - c.eye[1]) <= 0.03f && fabsf(f[i + 2] - c.eye[2]) <= 0.03f)) continue;
-            uint8_t* at = (uint8_t*)(f + i);
-            if (at >= c.body && at < c.body + 0x2000) continue;
-            int dofs = 0x7FFF;
-            for (int k = -0x80 / 4; k <= 0x80 / 4; ++k) {
-                if ((ptrdiff_t)i + k < 0 || i + k + 3 > n) continue;
-                float* d = f + i + k;
-                if (fabsf(d[0] - c.dir[0]) <= 0.06f && fabsf(d[1] - c.dir[1]) <= 0.06f && fabsf(d[2] - c.dir[2]) <= 0.06f) { dofs = k * 4; break; }
-            }
-            if (dofs == 0x7FFF) { ++g_cam_pos_only; continue; }  // position copies without a view direction: not a camera
-            g_cam_hits[g_cam_n] = (uintptr_t)at; g_cam_dirofs[g_cam_n] = dofs; ++g_cam_n;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        uint8_t* pb = partner_body();
+        if (!pb) return false;
+        const float *bp = (float*)(pb + 0xF0), *bf = (float*)(pb + 0xE0), *e = (float*)(pb + 0x1238), *d = (float*)(pb + 0x1244);
+        // the partner's own eye data when it is plausible (a remote body may not update it), else body + 1.6 m
+        float len = d[0] * d[0] + d[1] * d[1] + d[2] * d[2], dy = e[1] - bp[1];
+        *from_eye = fabsf(e[0] - bp[0]) < 1 && fabsf(e[2] - bp[2]) < 1 && dy > 0.4f && dy < 2.3f &&
+                    fabsf(len - 1) < 0.05f && d[0] * bf[0] + d[2] * bf[2] > 0;
+        for (int i = 0; i < 3; ++i) { pos[i] = *from_eye ? e[i] : bp[i]; dir[i] = *from_eye ? d[i] : bf[i]; }
+        if (!*from_eye) pos[1] += 1.6f;
+        len = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+        if (!(len > 0.1f && len < 10)) return false;
+        for (int i = 0; i < 3; ++i) { dir[i] /= len; pos[i] += dir[i] * 0.25f; }  // out of the partner's head model
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
-static DWORD WINAPI cam_scan_thread(LPVOID p) {
-    CamScan c = *(CamScan*)p; delete (CamScan*)p;
-    g_cam_n = 0; g_cam_pos_only = 0;
-    MEMORY_BASIC_INFORMATION mi;
-    for (uint8_t* a = (uint8_t*)0x10000; VirtualQuery(a, &mi, sizeof(mi)) == sizeof(mi); a = (uint8_t*)mi.BaseAddress + mi.RegionSize) {
-        if (mi.State == MEM_COMMIT && (mi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY)) && !(mi.Protect & PAGE_GUARD))
-            cam_scan_region((uint8_t*)mi.BaseAddress, mi.RegionSize, c);
-        if ((uintptr_t)a >= 0x7FFFFFFF0000ull) break;
+// The partner's own head and shoulders filled the view (12-22 18:03). The engine's near plane is one global (RVA
+// 0xF3E4E8, 0.1 m, only ever read): at 0.5 m nothing that close is drawn.
+static void spectate_near(bool on) {
+    float* z = (float*)((uint8_t*)GetModuleHandleA(nullptr) + 0xF3E4E8);
+    static float normal = 0;
+    if (on && !normal && *z > 0.01f && *z < 0.3f) { normal = *z; *z = 0.5f; }
+    else if (!on && normal) { *z = normal; normal = 0; }
+}
+static void* __fastcall cam_set_hook(uint8_t* cam, const float* pos, const float* dir, const float* up, void* a5, void* a6) {
+    static bool on = false;
+    static uint64_t last = 0;
+    alignas(16) static float sp[4], sd[4];
+    alignas(16) static const float world_up[4] = {0, 1, 0, 0};
+    float p[3], d[3];
+    bool eye = false;
+    if (!g_downed_at || !partner_eye(p, d, &eye)) {
+        if (on) { on = false; spectate_near(false); LOG_INFO("engine: spectate: own view back"); }
+        return g_cam_set_orig(cam, pos, dir, up, a5, a6);
     }
-    uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
-    char b[200];
-    // compare with the previous scan (taken looking another way): a real camera holds both views at one address
-    static uintptr_t prev[64]; static int prev_n = 0;
-    int both = 0;
-    for (int i = 0; i < g_cam_n; ++i)
-        for (int j = 0; j < prev_n; ++j)
-            if (prev[j] == g_cam_hits[i]) {
-                snprintf(b, sizeof(b), "engine: camera search: BOTH SCANS #%d %p dir at %+d", both, (void*)g_cam_hits[i], g_cam_dirofs[i]);
-                LOG_INFO(b);
-                if (both < 16) g_cam_both[both++] = g_cam_hits[i];
-            }
-    prev_n = g_cam_n; memcpy(prev, g_cam_hits, sizeof(uintptr_t) * g_cam_n);
-    if (both) g_cam_both_n = both;
-    snprintf(b, sizeof(b), "engine: camera search: eye (%.2f %.2f %.2f) dir (%.2f %.2f %.2f): %d hits", c.eye[0], c.eye[1],
-             c.eye[2], c.dir[0], c.dir[1], c.dir[2], g_cam_n);
-    LOG_INFO(b);
-    snprintf(b, sizeof(b), "engine: camera search: %d position copies without a direction skipped", g_cam_pos_only);
-    LOG_INFO(b);
-    for (int i = 0; i < g_cam_n; ++i) {
-        uintptr_t h = g_cam_hits[i];
-        bool in_exe = h >= base && h < base + 0x1100000;
-        snprintf(b, sizeof(b), "engine: camera search hit %p%s dir at %+d%s", (void*)h, in_exe ? " (in metro.exe)" : "",
-                 g_cam_dirofs[i], g_cam_dirofs[i] == 0x7FFF ? " (none)" : "");
+    uint64_t now = GetTickCount64();
+    float jump = fabsf(p[0] - sp[0]) + fabsf(p[1] - sp[1]) + fabsf(p[2] - sp[2]);
+    // network poses come in steps: ease towards them (~80 ms), but jump when starting or after a teleport
+    float k = !on || jump > 3 ? 1.0f : 1 - expf(-(float)(now - last) / 80.0f);
+    last = now;
+    for (int i = 0; i < 3; ++i) { sp[i] += (p[i] - sp[i]) * k; sd[i] += (d[i] - sd[i]) * k; }
+    if (sd[0] * sd[0] + sd[2] * sd[2] < 1e-4f) { sd[0] = d[0]; sd[2] = d[2] + 0.02f; }  // never parallel to world_up
+    if (!on) {
+        on = true;
+        spectate_near(true);
+        char b[160];
+        snprintf(b, sizeof(b), "engine: spectate: partner's eye (%.2f %.2f %.2f) dir (%.2f %.2f %.2f) from %s", sp[0], sp[1],
+                 sp[2], sd[0], sd[1], sd[2], eye ? "its eye data" : "its body");
         LOG_INFO(b);
     }
-    return 0;
+    return g_cam_set_orig(cam, sp, sd, world_up, a5, a6);
 }
 
 static void __fastcall slog_hook(const char* s) {
@@ -1955,6 +1953,22 @@ static spp_t g_spp_orig = nullptr;
 
 static std::atomic<uint32_t> g_auto_spawn_s{0};
 void engine_set_auto_spawn(uint32_t delay_s) { g_auto_spawn_s = delay_s; }
+// Does the inventory's current firearm hold the drawn marker? (see holster_stray; true when there is no firearm)
+static bool weapon_in_hand(uint8_t* e) {
+    uint8_t* inv = *(uint8_t**)(e + 0xB70);
+    uint8_t* owner = inv && *(uint8_t**)(inv + 0x28) ? *(uint8_t**)(*(uint8_t**)(inv + 0x28) + 8) : nullptr;
+    if (!owner) return true;
+    using vf_t = uint8_t*(__fastcall*)(void*);
+    using cur_t = uint8_t*(__fastcall*)(uint8_t*, uint64_t, uint64_t, uint64_t);
+    uint8_t* cur = ((cur_t)(*(void***)inv)[0x68 / 8])(inv, 0, 0, 0);
+    for (int k = 0; cur && k < *(uint16_t*)(owner + 0x15A); ++k) {
+        uint8_t* t = **(uint8_t***)(*(uint8_t**)(owner + 0x150) + k * 8);
+        if (!t || strncmp(entity_name(t), "wpn_", 4)) continue;
+        uint8_t* it_e = t - 0xA0;
+        if (((vf_t)(*(void***)it_e)[0x6F0 / 8])(it_e) == cur) return *(void**)(it_e + 0x5B8) != nullptr;
+    }
+    return true;
+}
 // A new (cloned) client body starts with two weapons drawn: its current one plus another (l19: AK + revolver, both play
 // the idle inspect) until the first weapon switch (FINDINGS 5.7). A stray is a firearm (weapon-index slot 1/2/6/16,
 // RVA 0x4EBE00) that is not the inventory's current item (inv vtbl+0x68, as the select path RVA 0x4EB9F7 asks) but
@@ -1982,7 +1996,7 @@ static int holster_stray(uint8_t* e, int mode) {
         snprintf(b, sizeof(b), " %X'%s's%u%s 5B8=%p 5D4=%08X%s", *(uint16_t*)(it_e + 0x108), entity_name(t), slot,
                  item == cur ? "(current)" : "", *(void**)(it_e + 0x5B8), *(uint32_t*)(it_e + 0x5D4), stray ? " STRAY" : "");
         out += b;
-        if (stray && mode >= 2) {
+        if ((stray && mode == 2) || (item == cur && mode == 3)) {  // 3: the current weapon (downed)
             ((vf_t)(*(void***)item)[0xE8 / 8])(item);
             ((vf_t)(*(void***)item)[0x240 / 8])(item);
             ++n;
@@ -2109,55 +2123,6 @@ void engine_tick() {
         LOG_INFO("engine: F4 - going down (test key)");
     }
     f4_was = f4;
-    // F8 camera probe (2026-12-22, for spectating): 1st press snapshots our body's floats, 2nd press logs the floats
-    // that changed (owner turns the mouse in between, standing still) = candidates for the view yaw / pitch.
-    static bool f8_was = false;
-    static std::vector<float> cam_snap;
-    static uint8_t* cam_body = nullptr;
-    bool f8 = (GetAsyncKeyState(VK_F8) & 0x8000) != 0 && g_game_hwnd && GetForegroundWindow() == g_game_hwnd;
-    if (f8 && !f8_was && ctl && GetAsyncKeyState(VK_SHIFT) >= 0) {  // F8: camera search (Shift+F8: the old probe)
-        auto* c = new CamScan{{*(float*)(ctl + 0x1238), *(float*)(ctl + 0x123C), *(float*)(ctl + 0x1240)},
-                              {*(float*)(ctl + 0x1244), *(float*)(ctl + 0x1248), *(float*)(ctl + 0x124C)}, ctl};
-        LOG_INFO("engine: F8 camera search started (stand still)");
-        CloseHandle(CreateThread(nullptr, 0, cam_scan_thread, c, 0, nullptr));
-    } else if (f8 && !f8_was && ctl) {
-        const int n = 0x2000 / 4;
-        if (cam_body != ctl || cam_snap.empty()) {
-            cam_snap.assign((float*)ctl, (float*)ctl + n);
-            cam_body = ctl;
-            LOG_INFO("engine: F8 camera probe: snapshot taken; turn the mouse, then press F8 again");
-        } else {
-            std::string out = "engine: F8 camera probe: changed:";
-            int shown = 0;
-            for (int i = 0; i < n && shown < 60; ++i) {
-                float a0 = cam_snap[i], a1 = ((float*)ctl)[i];
-                if (a0 == a1 || !(a0 == a0) || !(a1 == a1) || fabsf(a0) > 1000 || fabsf(a1) > 1000) continue;
-                if (fabsf(a1 - a0) < 0.05f) continue;
-                char x[48]; snprintf(x, sizeof(x), " +%X:%.3f>%.3f", i * 4, a0, a1); out += x; ++shown;
-            }
-            LOG_INFO(out);
-            cam_snap.clear();
-        }
-    }
-    f8_was = f8;
-    // F3 camera test (2026-12-22): each press takes the next candidate found by two F8 scans and, for 5 s, writes our
-    // eye position 3 m higher into it every tick. The one that lifts the view is the render camera.
-    static bool f3_was = false;
-    static int cam_try = -1;
-    static uint64_t cam_try_until = 0;
-    // also '[' (Russian layout: the key left of ']'): the owner's F3 never reached us (12-22 17:21)
-    bool f3 = (GetAsyncKeyState(VK_F3) & 0x8000) != 0 || (GetAsyncKeyState(VK_OEM_4) & 0x8000) != 0;
-    if (f3 && !f3_was && g_game_hwnd && GetForegroundWindow() == g_game_hwnd && g_cam_both_n == 0)
-        LOG_INFO("engine: camera test key: no candidates yet (press F8 twice first)");
-    if (f3 && !f3_was && g_cam_both_n > 0 && g_game_hwnd && GetForegroundWindow() == g_game_hwnd) {
-        cam_try = (cam_try + 1) % g_cam_both_n;
-        cam_try_until = GetTickCount64() + 5000;
-        char b[96]; snprintf(b, sizeof(b), "engine: F3 camera test #%d %p (5 s)", cam_try, (void*)g_cam_both[cam_try]);
-        LOG_INFO(b);
-    }
-    f3_was = f3;
-    if (cam_try >= 0 && ctl && GetTickCount64() < cam_try_until)
-        cam_write_up(g_cam_both[cam_try], (float*)(ctl + 0x1238));
     // Host: no reload on death while a partner is in the game (an in-process reload crashes in MP, RVA 0x3175A).
     // When the host's health (entity+0x308) drops under 0.3, refill it and put the host 1.2 m in front of slot 1's
     // body. A one-shot kill from above 0.3 still goes to the restart in dllmain (engine_host_dead).
@@ -2205,14 +2170,34 @@ void engine_tick() {
             LOG_INFO(b);
         }
     }
-    // Downed (see hit_hp_hook): cheap spectating - keep our body 1.5 m behind the partner, so our view looks over
-    // its shoulder; after kDownMs stand up 1.2 m in front of it with full health.
-    // shortcut: we can still shoot while down; upgrade: block input and switch the camera instead of moving the body.
+    // After the downed state: draw the weapon again and check that it worked (drawn marker at weapon entity+0x5B8).
+    // The game draws with a select whose state byte 2 is 0 and all three arguments 0 (log 12-22 18:09:54: the level
+    // start; RVA 0x4EB890 then calls item vtbl+0xD0). The state with byte 2 = 1 that follows draws nothing: replaying
+    // that one left the player without weapon and hands (18:10:25).
+    static int g_draw_tries = 0;
+    static uint64_t g_draw_at = 0;
+    if (g_draw_tries > 0 && ctl && !g_downed_at && GetTickCount64() >= g_draw_at) {
+        uint8_t* inv = *(uint8_t**)(ctl + 0xB70);
+        if (weapon_in_hand(ctl)) {
+            g_draw_tries = 0;
+            LOG_INFO("engine: downed: weapon is back in hand");
+        } else if (g_sel_orig && inv && g_last_sel_inv == inv) {
+            alignas(16) uint8_t st[0x40] = {};
+            st[0] = g_last_sel[0]; st[1] = g_last_sel[1];
+            st[0x18] = st[0x19] = st[0x1A] = 0xFF;
+            g_sel_orig(inv, st, 0, 0, 0);
+            LOG_INFO("engine: downed: drawing the weapon, slot " + std::to_string(st[0]) + ", tries left " + std::to_string(g_draw_tries - 1));
+            --g_draw_tries; g_draw_at = GetTickCount64() + 1500;
+        } else g_draw_tries = 0;
+    }
+    // Downed (see hit_hp_hook): keys blocked, the view goes to the partner's eyes (cam_set_hook); after kDownMs stand up
+    // 1.2 m in front of the partner with full health.
     static uint8_t* downed_body = nullptr;
     if (uint64_t at = g_downed_at) {
         if (downed_body != ctl) {
             if (downed_body) { g_downed_at = 0; downed_body = nullptr; }  // a new body: not down any more
-            else { downed_body = ctl; LOG_INFO("engine: downed: a deadly hit left us at 5% health; watching the partner"); }
+            else { downed_body = ctl; if (ctl) *(float*)(ctl + 0x308) = 1.0f;  // full health now: low health tints the partner's view red (12-22 18:11)
+                   LOG_INFO("engine: downed: a deadly hit left us at 5% health; watching the partner"); }
         }
         uint8_t* pb = g_players && g_players->size >= 2 ? partner_body() : nullptr;
         if (g_downed_at && ctl) {
@@ -2221,29 +2206,16 @@ void engine_tick() {
                 *(float*)(ctl + 0x308) = 1.0f;
                 *(uint32_t*)(ctl + 0x134C) = 0;  // no key held from before the downed state
                 if (pb) place_near(ctl, pb, 1.2f);
+                g_draw_tries = 3; g_draw_at = 0;  // weapon back in hand (below)
                 LOG_INFO(std::string("engine: downed: back up") + (pb ? " next to the partner" : ""));
             } else {
                 *(uint32_t*)(ctl + 0x134C) = 0;  // held input flags (walk keys etc.) off while down
             }
-            if (g_downed_at && pb) {
-                // Spectating (2026-12-22): turn our view to the partner every frame. View yaw in radians at body+0x654
-                // (copies at +0x660, +0x66C), found with the F8 probe: forward = (sin yaw, cos yaw) in x/z, which
-                // matched the body matrix on both copies. Pitch stays with the mouse.
-                float vx = *(float*)(pb + 0xF0) - *(float*)(ctl + 0xF0), vz = *(float*)(pb + 0xF8) - *(float*)(ctl + 0xF8);
-                if (vx * vx + vz * vz > 0.01f) {
-                    float yaw = atan2f(vx, vz);
-                    *(float*)(ctl + 0x654) = yaw; *(float*)(ctl + 0x660) = yaw; *(float*)(ctl + 0x66C) = yaw;
-                }
-            }
-            if (g_downed_at && pb) {
-                // not every frame: moving the body each frame crashed the host 7 s into the first downed test
-                // (15:52:35, AV RVA 0x575FD5 in a physics callback). Re-place only when we are more than 2.5 m off.
-                static uint64_t moved_at = 0;
-                float dx = *(float*)(ctl + 0xF0) - *(float*)(pb + 0xF0), dz = *(float*)(ctl + 0xF8) - *(float*)(pb + 0xF8);
-                if (GetTickCount64() - moved_at > 500 && dx * dx + dz * dz > 2.5f * 2.5f) {
-                    moved_at = GetTickCount64();
-                    place_near(ctl, pb, -2.0f);  // 2 m behind: the partner fills the view without blocking it
-                }
+            // The view goes to the partner's eyes in cam_set_hook. Our gun is drawn relative to the camera, so put it away.
+            static uint64_t hidden_for = 0;
+            if (g_downed_at && pb && hidden_for != at) {
+                hidden_for = at;
+                holster_stray(ctl, 3);
             }
         }
     }
@@ -3171,8 +3143,6 @@ static uint64_t __fastcall mv_off_hook(uint8_t* a, uint64_t t, uint64_t y, uint6
 // Diagnostics (FINDINGS 5.7, session 14): when does a weapon switch reach the game's select path RVA 0x4EB890(inv,
 // state, draw, force, hide_current) and the network inventory apply RVA 0x25DB20(inv, state byte)? Capped logs.
 // File `metro_coop/skip_net_inv` in the game folder makes the network apply a no-op (probe for host interference).
-typedef uint64_t(__fastcall* sel5_t)(uint8_t*, uint8_t*, uint64_t, uint64_t, uint64_t);
-static sel5_t g_sel_orig = nullptr;
 static act_slot_t g_netinv_orig = nullptr;
 static uint64_t __fastcall sel_hook(uint8_t* inv, uint8_t* st, uint64_t a3, uint64_t a4, uint64_t a5) {
     static int logged = 0;
@@ -3184,6 +3154,8 @@ static uint64_t __fastcall sel_hook(uint8_t* inv, uint8_t* st, uint64_t a3, uint
         for (int j = 0; st && j < 0x22; ++j) { snprintf(b, sizeof(b), "%02X", st[j]); out += b; }
         LOG_INFO(out + "}");
     }
+    uint8_t* me = controlled();
+    if (st && me && inv == *(uint8_t**)(me + 0xB70)) { memcpy(g_last_sel, st, 0x22); g_last_sel_inv = inv; }
     return g_sel_orig(inv, st, a3, a4, a5);
 }
 static uint64_t __fastcall netinv_hook(uint8_t* inv, uint64_t st, uint64_t y, uint64_t z) {
@@ -3202,6 +3174,7 @@ static void install_netframe_counter() {
     auto* exe = (uint8_t*)GetModuleHandleA(nullptr);
     if (MH_CreateHook(exe + 0x3EF4C4, (LPVOID)&mv_on_hook, (LPVOID*)&g_mv_on_orig) == MH_OK) MH_EnableHook(exe + 0x3EF4C4);
     if (MH_CreateHook(exe + 0x3EF500, (LPVOID)&mv_off_hook, (LPVOID*)&g_mv_off_orig) == MH_OK) MH_EnableHook(exe + 0x3EF500);
+    if (MH_CreateHook(exe + 0x6C3200, (LPVOID)&cam_set_hook, (LPVOID*)&g_cam_set_orig) == MH_OK) MH_EnableHook(exe + 0x6C3200);
     if (MH_CreateHook(exe + 0x4EB890, (LPVOID)&sel_hook, (LPVOID*)&g_sel_orig) == MH_OK) MH_EnableHook(exe + 0x4EB890);
     if (MH_CreateHook(exe + 0x25DB20, (LPVOID)&netinv_hook, (LPVOID*)&g_netinv_orig) == MH_OK) MH_EnableHook(exe + 0x25DB20);
     if (MH_CreateHook(exe + 0x4E3CE0, (LPVOID)&ammo_find_hook, (LPVOID*)&g_ammo_find_orig) == MH_OK)

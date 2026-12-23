@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <atomic>
 #include <cstdint>
+#include <ctime>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -24,6 +25,8 @@ struct Config {
     uint16_t engine_bind_port = 0;  // 0 = engine default 1000; e.g. 1001 for a second instance on the same PC
     uint32_t auto_spawn_s = 15;     // host: spawn a body for a joining player this many seconds after it connects (0 = off)
     std::string join_address = "127.0.0.1";  // F11 joins this host
+    int64_t mode_until = 0;         // written by the launcher: unix time until which a start counts as a co-op start
+                                    // (0 = every start); later starts (from Steam) leave the game alone
     std::string mode;               // set by the launcher: "host" = host once a level is loaded, "join" = join join_address
                                     // once the main menu is up; empty = only exec_on_start and the F9/F11 hotkeys
 };
@@ -57,6 +60,7 @@ static Config load_config(const std::string& path) {
         else if (k == "auto_spawn_s") c.auto_spawn_s = (uint32_t)strtoul(v.c_str(), nullptr, 0);
         else if (k == "join_address") c.join_address = v;
         else if (k == "mode") c.mode = v;
+        else if (k == "mode_until") c.mode_until = strtoll(v.c_str(), nullptr, 10);
     }
     return c;
 }
@@ -167,6 +171,13 @@ static DWORD WINAPI main_thread(LPVOID) {
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
     LOG_INFO(std::string("metro_coop starting in ") + exe);
     Config cfg = load_config(dir + "metro_coop.ini");
+    // Started from Steam and not by the launcher: stay out, so single player is untouched (no hosting, no hooks).
+    // METRO_COOP_SESSION is inherited by games the mod restarts itself, possibly long after mode_until.
+    if (cfg.mode_until && time(nullptr) > cfg.mode_until && !GetEnvironmentVariableA("METRO_COOP_SESSION", nullptr, 0)) {
+        LOG_INFO("not started by the launcher: co-op off");
+        return 0;
+    }
+    SetEnvironmentVariableA("METRO_COOP_SESSION", "1");
     LOG_INFO("exec_on_start: '" + cfg.exec_on_start + "' after " + std::to_string(cfg.exec_delay_s) + " s");
 
     Sleep(2000);  // as in the tested builds: let the game finish starting before hooking
